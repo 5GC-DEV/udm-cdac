@@ -16,7 +16,7 @@ require (
 )
 
 require (
-	github.com/5GC-DEV/util-cdac v0.4.3 // indirect
+	github.com/5GC-DEV/util-cdac v0.5.1 // indirect
 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bytedance/sonic v1.13.3 // indirect
