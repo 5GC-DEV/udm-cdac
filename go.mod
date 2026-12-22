@@ -3,7 +3,6 @@ module github.com/omec-project/udm
 go 1.24.0
 
 require (
-	github.com/5GC-DEV/openapi-cdac v0.4.3
 	github.com/antihax/optional v1.0.0
 	github.com/gin-gonic/gin v1.10.1
 	github.com/google/uuid v1.6.0
@@ -16,6 +15,7 @@ require (
 )
 
 require (
+	github.com/5GC-DEV/openapi-cdac v1.0.1-0.20261222101713-8d8faf02743c // indirect
 	github.com/5GC-DEV/util-cdac v0.5.1 // indirect
 	github.com/asaskevich/govalidator v0.0.0-20230301143203-a9d515a09cc2 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect

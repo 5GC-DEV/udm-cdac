@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"github.com/5GC-DEV/openapi-cdac/Nnrf_NFDiscovery"
 	"github.com/5GC-DEV/openapi-cdac/models"
@@ -88,7 +89,9 @@ var SendNfDiscoveryToNrf = func(nrfUri string, targetNfType, requesterNfType mod
 }
 
 func SendNFInstancesUDR(id string, types int) string {
+	startTime := time.Now()
 	logger.ConsumerLog.Infof("Sending NRF discovery for SUPI=%s", id)
+	logger.ConsumerLog.Infof("[TIMING] SendNFInstancesUDR START supi=%s", id)
 	self := udmContext.UDM_Self()
 	targetNfType := models.NfType_UDR
 	requestNfType := models.NfType_UDM
@@ -104,13 +107,21 @@ func SendNFInstancesUDR(id string, types int) string {
 	// case NFDiscoveryToUDRParamGpsi:
 	// 	localVarOptionals.Gpsi = optional.NewString(id)
 	// }
+	logger.ConsumerLog.Infof("[TIMING] SendSearchNFInstances START supi=%s", id)
+	searchStart := time.Now()
 	result, err := SendSearchNFInstances(self.NrfUri, targetNfType, requestNfType, localVarOptionals)
+	logger.ConsumerLog.Infof("[TIMING] SendSearchNFInstances END supi=%s took=%s err=%v instances=%d",
+		id, time.Since(searchStart), err, len(result.NfInstances))
 	if err != nil {
 		logger.Handlelog.Error(err.Error())
+		logger.ConsumerLog.Infof("[TIMING] SendNFInstancesUDR END supi=%s total=%s result=error",
+			id, time.Since(startTime))
 		return ""
 	}
 	for _, profile := range result.NfInstances {
 		return util.SearchNFServiceUri(profile, models.ServiceName_NUDR_DR, models.NfServiceStatus_REGISTERED)
 	}
+	logger.ConsumerLog.Infof("[TIMING] SendNFInstancesUDR END supi=%s total=%s result=empty",
+		id, time.Since(startTime))
 	return ""
 }

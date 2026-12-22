@@ -1,8 +1,6 @@
-github.com/5GC-DEV/openapi-cdac v0.4.3 h1:aHHJpuwVe+8k3faUxp0LKEia7e6Cv8oYLS5AqtBb6Xg=
-github.com/5GC-DEV/openapi-cdac v0.4.3/go.mod h1:C9NUfKZO1bMwFxB/ZSKqSS6g0B3gBA+n1B1N2YZoCh0=
 github.com/5GC-DEV/openapi-cdac v1.0.0/go.mod h1:TFxV/NlwA7waEk3BqH6baTQ8oWpPMRDFC1YCEpPjl04=
-github.com/5GC-DEV/openapi-cdac v1.0.1-0.20260701094837-fcfd9c9aecfe h1:FaxC/Mv0eE++mfg5MpHRummwpdRKuAdfyAh76+C2WJo=
-github.com/5GC-DEV/openapi-cdac v1.0.1-0.20260701094837-fcfd9c9aecfe/go.mod h1:C9NUfKZO1bMwFxB/ZSKqSS6g0B3gBA+n1B1N2YZoCh0=
+github.com/5GC-DEV/openapi-cdac v1.0.1-0.20261222101713-8d8faf02743c h1:kDofSXEcDPzCB5ZgR6PvWFpHyoa+GP1FpXZqimSU9OU=
+github.com/5GC-DEV/openapi-cdac v1.0.1-0.20261222101713-8d8faf02743c/go.mod h1:C9NUfKZO1bMwFxB/ZSKqSS6g0B3gBA+n1B1N2YZoCh0=
 github.com/5GC-DEV/util-cdac v0.5.1 h1:sUOKEp8jNlG4IvTPWixXE66Ynnde7/LLwt7mBua/mhY=
 github.com/5GC-DEV/util-cdac v0.5.1/go.mod h1:IHTEJn2S2C/SDlKxFkgXbepYFhgxSTm7uhbxHOF42xQ=
 github.com/antihax/optional v1.0.0 h1:xK2lYat7ZLaVVcIuj82J8kIro4V6kDe0AUDFboUCwcg=
