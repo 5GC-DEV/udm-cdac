@@ -8,80 +8,81 @@ package util
 import (
 	"fmt"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 )
 
-// SearchNFServiceUri searches for a specific service URI within an NF Profile based on service name and status.
-func SearchNFServiceUri(nfProfile models.NfProfile, serviceName models.ServiceName,
-	nfServiceStatus models.NfServiceStatus,
-) string {
-	if nfProfile.NfServices == nil {
-		return ""
-	}
+func SearchNFServiceUri(nfProfile models.NFProfileDiscovery, serviceName models.ServiceName,
+	nfServiceStatus models.NFServiceStatus,
+) (nfUri string) {
+	for _, service := range nfProfileServices(nfProfile) {
+		if service.GetServiceName() != serviceName || service.GetNfServiceStatus() != nfServiceStatus {
+			continue
+		}
 
-	for _, service := range *nfProfile.NfServices {
-		// Filter by service name and status
-		if service.ServiceName == serviceName && service.NfServiceStatus == nfServiceStatus {
-			// Extract URI using helper to keep nesting low
-			if uri := extractUri(nfProfile, service); uri != "" {
-				return uri
-			}
+		nfUri = resolveNFServiceURI(nfProfile, service)
+		if nfUri != "" {
+			return nfUri
 		}
 	}
 
 	return ""
 }
 
-// extractUri handles the priority logic for selecting an NF URI.
-func extractUri(nfProfile models.NfProfile, service models.NfService) string {
-	// Priority 1: Global NF FQDN
-	if nfProfile.Fqdn != "" {
-		return nfProfile.Fqdn
+// nfProfileServices returns nfProfile's NF services, preferring the TS 29.510
+// Rel-16 nfServiceList over the deprecated nfServices array.
+func nfProfileServices(nfProfile models.NFProfileDiscovery) []models.NFService {
+	nfServiceList := nfProfile.GetNfServiceList()
+	if len(nfServiceList) == 0 {
+		return nfProfile.GetNfServices()
 	}
-	// Priority 2: Service specific FQDN
-	if service.Fqdn != "" {
-		return service.Fqdn
+	services := make([]models.NFService, 0, len(nfServiceList))
+	for _, service := range nfServiceList {
+		services = append(services, service)
 	}
-	// Priority 3: API Prefix
-	if service.ApiPrefix != "" {
-		return service.ApiPrefix
-	}
-	// Priority 4: IP Endpoints
-	return resolveUriFromEndpoints(nfProfile, service)
+	return services
 }
 
-// resolveUriFromEndpoints extracts URI from IP endpoints or falls back to NF addresses.
-func resolveUriFromEndpoints(nfProfile models.NfProfile, service models.NfService) string {
-	if service.IpEndPoints == nil || len(*service.IpEndPoints) == 0 {
+func resolveNFServiceURI(nfProfile models.NFProfileDiscovery, service models.NFService) string {
+	if nfProfile.GetFqdn() != "" {
+		return nfProfile.GetFqdn()
+	}
+
+	if service.GetFqdn() != "" {
+		return service.GetFqdn()
+	}
+
+	if service.GetApiPrefix() != "" {
+		return service.GetApiPrefix()
+	}
+
+	return resolveNFServiceEndpointURI(service, nfProfile.GetIpv4Addresses())
+}
+
+func resolveNFServiceEndpointURI(service models.NFService, profileIPv4Addresses []string) string {
+	ipEndPoints := service.GetIpEndPoints()
+	for _, point := range ipEndPoints {
+		if point.GetIpv4Address() != "" {
+			return getSbiUri(service.GetScheme(), point.GetIpv4Address(), point.GetPort())
+		}
+	}
+
+	if len(profileIPv4Addresses) == 0 || len(ipEndPoints) == 0 {
 		return ""
 	}
 
-	point := (*service.IpEndPoints)[0]
-	// Use endpoint IP if available
-	if point.Ipv4Address != "" {
-		return getSbiUri(service.Scheme, point.Ipv4Address, point.Port)
-	}
-	// Fallback to NF level IPv4 address if endpoint address is missing
-	if len(nfProfile.Ipv4Addresses) > 0 {
-		return getSbiUri(service.Scheme, nfProfile.Ipv4Addresses[0], point.Port)
-	}
-
-	return ""
+	return getSbiUri(service.GetScheme(), profileIPv4Addresses[0], ipEndPoints[0].GetPort())
 }
 
-// getSbiUri constructs a URI string based on scheme, IP, and port.
-func getSbiUri(scheme models.UriScheme, ipv4Address string, port int32) string {
+func getSbiUri(scheme models.UriScheme, ipv4Address string, port int32) (uri string) {
 	if port != 0 {
-		return fmt.Sprintf("%s://%s:%d", scheme, ipv4Address, port)
+		uri = fmt.Sprintf("%s://%s:%d", scheme, ipv4Address, port)
+	} else {
+		switch scheme {
+		case models.URISCHEME_HTTP:
+			uri = fmt.Sprintf("%s://%s:80", scheme, ipv4Address)
+		case models.URISCHEME_HTTPS:
+			uri = fmt.Sprintf("%s://%s:443", scheme, ipv4Address)
+		}
 	}
-
-	// Default ports for HTTP/HTTPS if not specified
-	switch scheme {
-	case models.UriScheme_HTTP:
-		return fmt.Sprintf("%s://%s:80", scheme, ipv4Address)
-	case models.UriScheme_HTTPS:
-		return fmt.Sprintf("%s://%s:443", scheme, ipv4Address)
-	default:
-		return fmt.Sprintf("%s://%s", scheme, ipv4Address)
-	}
+	return uri
 }

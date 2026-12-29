@@ -1,6 +1,7 @@
+// SPDX-FileCopyrightText: 2025 Intel Corporation
+// SPDX-FileCopyrightText: 2024 Canonical Ltd.
 // SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
 // Copyright 2019 free5GC.org
-// SPDX-FileCopyrightText: 2024 Canonical Ltd.
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -8,21 +9,23 @@ package context
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/Nnrf_NFDiscovery"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/Nnrf_NFDiscovery"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/5GC-DEV/util-cdac/idgenerator"
-	"github.com/5GC-DEV/util-cdac/util_3gpp/suci"
-	"github.com/omec-project/udm/factory"
+	"github.com/omec-project/udm/logger"
+	"github.com/omec-project/udm/suci"
 )
 
 var udmContext UDMContext
+
+const uecmUriPrefix = "/nudm-uecm/v1/"
 
 const (
 	LocationUriAmf3GppAccessRegistration int = iota
@@ -33,10 +36,8 @@ const (
 	LocationUriAuthEvents // New constant for AuthEvent resource URI type.
 )
 
-const uecmUriPrefix = "/nudm-uecm/v1/"
-
 func init() {
-	UDM_Self().NfService = make(map[models.ServiceName]models.NfService)
+	UDM_Self().NfService = make(map[models.ServiceName]models.NFService)
 	UDM_Self().EeSubscriptionIDGenerator = idgenerator.NewGenerator(1, math.MaxInt32)
 }
 
@@ -47,52 +48,82 @@ type UDMContext struct {
 	RegisterIPv4                   string // IP register to NRF
 	BindingIPv4                    string
 	UriScheme                      models.UriScheme
-	NfService                      map[models.ServiceName]models.NfService
+	NfService                      map[models.ServiceName]models.NFService
 	NFDiscoveryClient              *Nnrf_NFDiscovery.APIClient
 	UdmUePool                      sync.Map // map[supi]*UdmUeContext
 	NrfUri                         string
 	GpsiSupiList                   models.IdentityData
-	SharedSubsDataMap              map[string]models.SharedData // sharedDataIds as key
-	SubscriptionOfSharedDataChange sync.Map                     // subscriptionID as key
-	NfStatusSubscriptions          sync.Map                     // map[NfInstanceID]models.NrfSubscriptionData.SubscriptionId
+	SharedSubsDataMap              map[string]models.SharedDataUdm // sharedDataIds as key
+	SubscriptionOfSharedDataChange sync.Map                        // subscriptionID as key
+	sharedSubsLock                 sync.Mutex                      // serializes updates of SubscriptionOfSharedDataChange values
+	NfStatusSubscriptions          sync.Map                        // map[NfInstanceID]models.NrfSubscriptionData.SubscriptionId
 	SuciProfiles                   []suci.SuciProfile
 	EeSubscriptionIDGenerator      *idgenerator.IDGenerator
-	PlmnList                       []factory.PlmnSupportItem
 	SBIPort                        int
 	EnableNrfCaching               bool
 	NrfCacheEvictionInterval       time.Duration
+	PlmnList                       []models.PlmnId
+	plmnListLock                   sync.RWMutex
 }
 
 type UdmUeContext struct {
-	Supi                              string
-	Gpsi                              string
-	ExternalGroupID                   string
-	Nssai                             *models.Nssai
-	Amf3GppAccessRegistration         *models.Amf3GppAccessRegistration
-	AmfNon3GppAccessRegistration      *models.AmfNon3GppAccessRegistration
-	AccessAndMobilitySubscriptionData *models.AccessAndMobilitySubscriptionData
-	SmfSelSubsData                    *models.SmfSelectionSubscriptionData
-	UeCtxtInSmfData                   *models.UeContextInSmfData
-	TraceData                         *models.TraceData
-	SessionManagementSubsData         map[string]models.SessionManagementSubscriptionData
-	SubsDataSets                      *models.SubscriptionDataSets
-	SubscribeToNotifChange            map[string]*models.SdmSubscription
-	SubscribeToNotifSharedDataChange  *models.SdmSubscription
-	PduSessionID                      string
-	UdrUri                            string
-	UdmSubsToNotify                   map[string]*models.SubscriptionDataSubscriptions
-	LastAuthenticationEvent           *models.AuthEvent                 // Field to store the last authentication event. This is needed to validate subsequent deletion requests.
-	EeSubscriptions                   map[string]*models.EeSubscription // subscriptionID as key
-	TraceDataResponse                 models.TraceDataResponse
-	amSubsDataLock                    sync.Mutex
-	smfSelSubsDataLock                sync.Mutex
-	SmSubsDataLock                    sync.RWMutex
+	Supi                             string
+	Gpsi                             string
+	ExternalGroupID                  string
+	Amf3GppAccessRegistration        *models.Amf3GppAccessRegistration
+	AmfNon3GppAccessRegistration     *models.AmfNon3GppAccessRegistration
+	SessionManagementSubsData        map[string]models.SessionManagementSubscriptionData
+	SubscribeToNotifChange           map[string]*models.SdmSubscription
+	SubscribeToNotifSharedDataChange *models.SdmSubscription
+	PduSessionID                     string
+	UdrUri                           string
+	UdmSubsToNotify                  map[string]*models.SubscriptionDataSubscriptions
+	LastAuthenticationEvent          *models.AuthEvent                 // Field to store the last authentication event. This is needed to validate subsequent deletion requests.
+	LastAuthEventId                  string                            // AuthEvent ID extracted from UDR response body or Location header.
+	EeSubscriptions                  map[string]*models.EeSubscription // subscriptionID as key
+	SmSubsDataLock                   sync.RWMutex
+	subscribeToNotifChangeLock       sync.Mutex
+	eeSubscriptionsLock              sync.RWMutex
+	udrUriLock                       sync.RWMutex
 }
 
 func (ue *UdmUeContext) init() {
 	ue.UdmSubsToNotify = make(map[string]*models.SubscriptionDataSubscriptions)
 	ue.EeSubscriptions = make(map[string]*models.EeSubscription)
 	ue.SubscribeToNotifChange = make(map[string]*models.SdmSubscription)
+}
+
+// GetOrSetUdrUri returns the cached UdrUri if already set; otherwise calls fetch.
+// Only non-empty results are cached; empty URIs are not cached so discovery is
+// retried on the next request, allowing recovery when NRF or UDR comes back.
+// Call ClearUdrUri to evict the cached URI and force re-discovery on the next
+// request (e.g., when the UDR endpoint changes).
+func (ue *UdmUeContext) GetOrSetUdrUri(fetch func() string) string {
+	ue.udrUriLock.RLock()
+	if ue.UdrUri != "" {
+		uri := ue.UdrUri
+		ue.udrUriLock.RUnlock()
+		return uri
+	}
+	ue.udrUriLock.RUnlock()
+
+	ue.udrUriLock.Lock()
+	defer ue.udrUriLock.Unlock()
+	if ue.UdrUri == "" {
+		if uri := fetch(); uri != "" {
+			ue.UdrUri = uri
+			return uri
+		}
+		return ""
+	}
+	return ue.UdrUri
+}
+
+// ClearUdrUri evicts the cached UDR URI so the next GetOrSetUdrUri call re-runs NRF discovery.
+func (ue *UdmUeContext) ClearUdrUri() {
+	ue.udrUriLock.Lock()
+	ue.UdrUri = ""
+	ue.udrUriLock.Unlock()
 }
 
 type UdmNFContext struct {
@@ -108,22 +139,27 @@ func (context *UDMContext) ManageSmData(smDatafromUDR []models.SessionManagement
 	smDataMap := make(map[string]models.SessionManagementSubscriptionData)
 	sNssaiList := make([]string, len(smDatafromUDR))
 	// to obtain all DNN configurations identified by "dnn" for all network slices where such DNN is available
-	AllDnnConfigsbyDnn := make([]models.DnnConfiguration, len(sNssaiList))
+	AllDnnConfigsbyDnn := make([]models.DnnConfiguration, 0, len(sNssaiList))
 	// to obtain all DNN configurations for all network slice(s)
 	AllDnns := make([]map[string]models.DnnConfiguration, len(smDatafromUDR))
 	var snssaikey string // Required snssai to obtain all DNN configurations
 
 	for idx, smSubscriptionData := range smDatafromUDR {
-		singleNssaiStr := openapi.MarshToJsonString(smSubscriptionData.SingleNssai)[0]
+		singleNssai := smSubscriptionData.GetSingleNssai()
+		singleNssaiStr := fmt.Sprintf("%d-%s", singleNssai.GetSst(), singleNssai.GetSd())
 		smDataMap[singleNssaiStr] = smSubscriptionData
 		// sNssaiList = append(sNssaiList, singleNssaiStr)
-		AllDnns[idx] = smSubscriptionData.DnnConfigurations
+		dnnConfigurations := make(map[string]models.DnnConfiguration)
+		if smSubscriptionData.DnnConfigurations != nil {
+			dnnConfigurations = *smSubscriptionData.DnnConfigurations
+		}
+		AllDnns[idx] = dnnConfigurations
 		if strings.Contains(singleNssaiStr, snssaiFromReq) {
 			snssaikey = singleNssaiStr
 		}
 
-		if _, ok := smSubscriptionData.DnnConfigurations[dnnFromReq]; ok {
-			AllDnnConfigsbyDnn = append(AllDnnConfigsbyDnn, smSubscriptionData.DnnConfigurations[dnnFromReq])
+		if dnnCfg, ok := dnnConfigurations[dnnFromReq]; ok {
+			AllDnnConfigsbyDnn = append(AllDnnConfigsbyDnn, dnnCfg)
 		}
 	}
 
@@ -131,15 +167,15 @@ func (context *UDMContext) ManageSmData(smDatafromUDR []models.SessionManagement
 }
 
 // HandleGetSharedData related functions
-func MappingSharedData(sharedDatafromUDR []models.SharedData) (mp map[string]models.SharedData) {
-	sharedSubsDataMap := make(map[string]models.SharedData)
-	for i := 0; i < len(sharedDatafromUDR); i++ {
-		sharedSubsDataMap[sharedDatafromUDR[i].SharedDataId] = sharedDatafromUDR[i]
+func MappingSharedData(sharedDatafromUDR []models.SharedDataUdm) (mp map[string]models.SharedDataUdm) {
+	sharedSubsDataMap := make(map[string]models.SharedDataUdm)
+	for _, sharedData := range sharedDatafromUDR {
+		sharedSubsDataMap[sharedData.SharedDataId] = sharedData
 	}
 	return sharedSubsDataMap
 }
 
-func ObtainRequiredSharedData(Sharedids []string, response []models.SharedData) (sharedDatas []models.SharedData) {
+func ObtainRequiredSharedData(Sharedids []string, response []models.SharedDataUdm) (sharedDatas []models.SharedDataUdm) {
 	sharedSubsDataMap := MappingSharedData(response)
 	Allkeys := make([]string, len(sharedSubsDataMap))
 	MatchedKeys := make([]string, len(Sharedids))
@@ -157,7 +193,7 @@ func ObtainRequiredSharedData(Sharedids []string, response []models.SharedData) 
 		counter += 1
 	}
 
-	shared_Data := make([]models.SharedData, len(MatchedKeys))
+	shared_Data := make([]models.SharedDataUdm, len(MatchedKeys))
 	if len(MatchedKeys) != 1 {
 		for i := 0; i < len(MatchedKeys); i++ {
 			shared_Data[i] = sharedSubsDataMap[MatchedKeys[i]]
@@ -171,7 +207,7 @@ func ObtainRequiredSharedData(Sharedids []string, response []models.SharedData) 
 // Returns the  SUPI from the SUPI list (SUPI list contains either a SUPI or a NAI)
 func GetCorrespondingSupi(list models.IdentityData) (id string) {
 	var identifier string
-	for i := 0; i < len(list.SupiList); i++ {
+	for i := 0; i < len(list.GetSupiList()); i++ {
 		if strings.Contains(list.SupiList[i], "imsi") {
 			identifier = list.SupiList[i]
 		}
@@ -179,59 +215,113 @@ func GetCorrespondingSupi(list models.IdentityData) (id string) {
 	return identifier
 }
 
-// functions related to Retrieval of multiple datasets(GetSupi)
-func (context *UDMContext) CreateSubsDataSetsForUe(supi string, body models.SubscriptionDataSets) {
-	ue, ok := context.UdmUeFindBySupi(supi)
-	if !ok {
-		ue = context.NewUdmUe(supi)
-	}
-	ue.SubsDataSets = &body
-}
-
-// Functions related to the trace data configuration
-func (context *UDMContext) CreateTraceDataforUe(supi string, body models.TraceData) {
-	ue, ok := context.UdmUeFindBySupi(supi)
-	if !ok {
-		ue = context.NewUdmUe(supi)
-	}
-	ue.TraceData = &body
-}
-
 // functions related to sdmSubscription (subscribe to notification of data change)
-func (udmUeContext *UdmUeContext) CreateSubscriptiontoNotifChange(subscriptionID string, body *models.SdmSubscription) {
+func (udmUeContext *UdmUeContext) CreateSubscriptionToNotifChange(subscriptionID string, body *models.SdmSubscription) {
+	udmUeContext.subscribeToNotifChangeLock.Lock()
+	defer udmUeContext.subscribeToNotifChangeLock.Unlock()
+
 	if _, exist := udmUeContext.SubscribeToNotifChange[subscriptionID]; !exist {
 		udmUeContext.SubscribeToNotifChange[subscriptionID] = body
 	}
 }
 
-// TODO: this function has wrong UE pool key with subscriptionID
+func (udmUeContext *UdmUeContext) UpdateSubscriptionToNotifChange(subscriptionID string, modification *models.SdmSubsModification) *models.SdmSubscription {
+	udmUeContext.subscribeToNotifChangeLock.Lock()
+	defer udmUeContext.subscribeToNotifChangeLock.Unlock()
+
+	sub, exists := udmUeContext.SubscribeToNotifChange[subscriptionID]
+	if !exists {
+		return nil
+	}
+	applySdmModification(sub, modification)
+	return deepCopySdmSubscription(sub)
+}
+
+// applySdmModification applies the fields set in modification to sub. A nil modification is a no-op.
+func applySdmModification(sub *models.SdmSubscription, modification *models.SdmSubsModification) {
+	if modification == nil {
+		return
+	}
+	if modification.HasExpires() {
+		sub.SetExpires(modification.GetExpires())
+	}
+	if modification.HasMonitoredResourceUris() {
+		sub.SetMonitoredResourceUris(modification.GetMonitoredResourceUris())
+	}
+	if modification.HasExpectedUeBehaviourThresholds() {
+		sub.SetExpectedUeBehaviourThresholds(modification.GetExpectedUeBehaviourThresholds())
+	}
+}
+
+// deepCopySdmSubscription returns a deep copy of sub. Slice fields
+// (MonitoredResourceUris) and map fields (ExpectedUeBehaviourThresholds) are
+// explicitly copied so that callers cannot mutate the cached subscription state
+// through the returned pointer after the lock is released.
+func deepCopySdmSubscription(sub *models.SdmSubscription) *models.SdmSubscription {
+	if sub == nil {
+		return nil
+	}
+	cp := *sub
+	if uris := sub.GetMonitoredResourceUris(); uris != nil {
+		urisCopy := make([]string, len(uris))
+		copy(urisCopy, uris)
+		cp.SetMonitoredResourceUris(urisCopy)
+	}
+	if src := sub.GetExpectedUeBehaviourThresholds(); src != nil {
+		dst := make(map[string]models.ExpectedUeBehaviourThreshold, len(src))
+		maps.Copy(dst, src)
+		cp.SetExpectedUeBehaviourThresholds(dst)
+	}
+	return &cp
+}
+
+func (udmUeContext *UdmUeContext) StoreEeSubscription(subscriptionID string, body *models.EeSubscription) {
+	udmUeContext.eeSubscriptionsLock.Lock()
+	defer udmUeContext.eeSubscriptionsLock.Unlock()
+
+	udmUeContext.EeSubscriptions[subscriptionID] = body
+}
+
+func (udmUeContext *UdmUeContext) DeleteEeSubscription(subscriptionID string) {
+	udmUeContext.eeSubscriptionsLock.Lock()
+	defer udmUeContext.eeSubscriptionsLock.Unlock()
+
+	delete(udmUeContext.EeSubscriptions, subscriptionID)
+}
+
+func (udmUeContext *UdmUeContext) HasEeSubscription(subscriptionID string) bool {
+	udmUeContext.eeSubscriptionsLock.RLock()
+	defer udmUeContext.eeSubscriptionsLock.RUnlock()
+
+	_, ok := udmUeContext.EeSubscriptions[subscriptionID]
+	return ok
+}
+
+// CreateSubstoNotifSharedData stores a shared data subscription under its subscriptionID.
 func (context *UDMContext) CreateSubstoNotifSharedData(subscriptionID string, body *models.SdmSubscription) {
 	context.SubscriptionOfSharedDataChange.Store(subscriptionID, body)
 }
 
-// functions related UecontextInSmfData
-func (context *UDMContext) CreateUeContextInSmfDataforUe(supi string, body models.UeContextInSmfData) {
-	ue, ok := context.UdmUeFindBySupi(supi)
-	if !ok {
-		ue = context.NewUdmUe(supi)
-	}
-	ue.UeCtxtInSmfData = &body
+// DeleteSubstoNotifSharedData removes a shared data subscription and reports whether it existed.
+func (context *UDMContext) DeleteSubstoNotifSharedData(subscriptionID string) bool {
+	context.sharedSubsLock.Lock()
+	defer context.sharedSubsLock.Unlock()
+	_, existed := context.SubscriptionOfSharedDataChange.LoadAndDelete(subscriptionID)
+	return existed
 }
 
-// functions for SmfSelectionSubscriptionData
-func (context *UDMContext) CreateSmfSelectionSubsDataforUe(supi string, body models.SmfSelectionSubscriptionData) {
-	ue, ok := context.UdmUeFindBySupi(supi)
+// UpdateSubstoNotifSharedData applies modification to a stored shared data subscription and returns a copy
+// of the updated subscription, or nil if the subscription does not exist.
+func (context *UDMContext) UpdateSubstoNotifSharedData(subscriptionID string, modification *models.SdmSubsModification) *models.SdmSubscription {
+	context.sharedSubsLock.Lock()
+	defer context.sharedSubsLock.Unlock()
+	value, ok := context.SubscriptionOfSharedDataChange.Load(subscriptionID)
 	if !ok {
-		ue = context.NewUdmUe(supi)
+		return nil
 	}
-	ue.SmfSelSubsData = &body
-}
-
-// SetSmfSelectionSubsData ... functions to set SmfSelectionSubscriptionData
-func (udmUeContext *UdmUeContext) SetSmfSelectionSubsData(smfSelSubsData *models.SmfSelectionSubscriptionData) {
-	udmUeContext.smfSelSubsDataLock.Lock()
-	defer udmUeContext.smfSelSubsDataLock.Unlock()
-	udmUeContext.SmfSelSubsData = smfSelSubsData
+	sub := value.(*models.SdmSubscription)
+	applySdmModification(sub, modification)
+	return deepCopySdmSubscription(sub)
 }
 
 // SetSMSubsData ... functions to set SessionManagementSubsData
@@ -260,7 +350,7 @@ func (context *UDMContext) UdmUeFindBySupi(supi string) (*UdmUeContext, bool) {
 func (context *UDMContext) UdmUeFindByGpsi(gpsi string) (*UdmUeContext, bool) {
 	var ue *UdmUeContext
 	ok := false
-	context.UdmUePool.Range(func(key, value interface{}) bool {
+	context.UdmUePool.Range(func(key, value any) bool {
 		candidate := value.(*UdmUeContext)
 		if candidate.Gpsi == gpsi {
 			ue = candidate
@@ -270,24 +360,6 @@ func (context *UDMContext) UdmUeFindByGpsi(gpsi string) (*UdmUeContext, bool) {
 		return true
 	})
 	return ue, ok
-}
-
-// Function to create the AccessAndMobilitySubscriptionData for Ue
-func (context *UDMContext) CreateAccessMobilitySubsDataForUe(supi string,
-	body models.AccessAndMobilitySubscriptionData,
-) {
-	ue, ok := context.UdmUeFindBySupi(supi)
-	if !ok {
-		ue = context.NewUdmUe(supi)
-	}
-	ue.AccessAndMobilitySubscriptionData = &body
-}
-
-// Function to set the AccessAndMobilitySubscriptionData for Ue
-func (udmUeContext *UdmUeContext) SetAMSubsriptionData(amData *models.AccessAndMobilitySubscriptionData) {
-	udmUeContext.amSubsDataLock.Lock()
-	defer udmUeContext.amSubsDataLock.Unlock()
-	udmUeContext.AccessAndMobilitySubscriptionData = amData
 }
 
 func (context *UDMContext) UdmAmf3gppRegContextExists(supi string) bool {
@@ -368,12 +440,12 @@ func (ue *UdmUeContext) GetLocationURI(types int) string {
 	return ""
 }
 
-func (ue *UdmUeContext) GetLocationURI2(types int, supi string) string {
+func (ue *UdmUeContext) GetLocationURI2(types int, ueId string) string {
 	switch types {
 	case LocationUriSharedDataSubscription:
 		// return UDM_Self().GetIPv4Uri() + "/nudm-sdm/v1/shared-data-subscriptions/" + nf.SubscriptionID
 	case LocationUriSdmSubscription:
-		return UDM_Self().GetIPv4Uri() + "/nudm-sdm/v1/" + supi + "/sdm-subscriptions/"
+		return UDM_Self().GetIPv4Uri() + "/nudm-sdm/v2/" + ueId + "/sdm-subscriptions/"
 	}
 	return ""
 }
@@ -392,16 +464,7 @@ func (ue *UdmUeContext) SameAsStoredGUAMI3gpp(inGuami models.Guami) bool {
 		return false
 	}
 	ug := ue.Amf3GppAccessRegistration.Guami
-	if ug != nil {
-		if (ug.PlmnId == nil) == (inGuami.PlmnId == nil) {
-			if ug.PlmnId != nil && ug.PlmnId.Mcc == inGuami.PlmnId.Mcc && ug.PlmnId.Mnc == inGuami.PlmnId.Mnc {
-				if ug.AmfId == inGuami.AmfId {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return guamiEqual(ug, inGuami)
 }
 
 func (ue *UdmUeContext) SameAsStoredGUAMINon3gpp(inGuami models.Guami) bool {
@@ -409,16 +472,15 @@ func (ue *UdmUeContext) SameAsStoredGUAMINon3gpp(inGuami models.Guami) bool {
 		return false
 	}
 	ug := ue.AmfNon3GppAccessRegistration.Guami
-	if ug != nil {
-		if (ug.PlmnId == nil) == (inGuami.PlmnId == nil) {
-			if ug.PlmnId != nil && ug.PlmnId.Mcc == inGuami.PlmnId.Mcc && ug.PlmnId.Mnc == inGuami.PlmnId.Mnc {
-				if ug.AmfId == inGuami.AmfId {
-					return true
-				}
-			}
-		}
-	}
-	return false
+	return guamiEqual(ug, inGuami)
+}
+
+func guamiEqual(left, right models.Guami) bool {
+	return left.GetAmfId() == right.GetAmfId() && plmnIdNidEqual(left.GetPlmnId(), right.GetPlmnId())
+}
+
+func plmnIdNidEqual(left, right models.PlmnIdNid) bool {
+	return left.GetMcc() == right.GetMcc() && left.GetMnc() == right.GetMnc() && left.GetNid() == right.GetNid()
 }
 
 func (context *UDMContext) GetIPv4Uri() string {
@@ -427,37 +489,54 @@ func (context *UDMContext) GetIPv4Uri() string {
 
 // GetSDMUri ... get subscriber data management service uri
 func (context *UDMContext) GetSDMUri() string {
-	return context.GetIPv4Uri() + "/nudm-sdm/v1"
+	return context.GetIPv4Uri() + "/nudm-sdm/v2"
 }
 
 func (context *UDMContext) InitNFService(serviceName []string, version string) {
 	tmpVersion := strings.Split(version, ".")
 	versionUri := "v" + tmpVersion[0]
 	for index, nameString := range serviceName {
-		name := models.ServiceName(nameString)
-		context.NfService[name] = models.NfService{
-			ServiceInstanceId: strconv.Itoa(index),
-			ServiceName:       name,
-			Versions: &[]models.NfServiceVersion{
-				{
-					ApiFullVersion:  version,
-					ApiVersionInUri: versionUri,
-				},
-			},
-			Scheme:          context.UriScheme,
-			NfServiceStatus: models.NfServiceStatus_REGISTERED,
-			ApiPrefix:       context.GetIPv4Uri(),
-			IpEndPoints: &[]models.IpEndPoint{
-				{
-					Ipv4Address: context.RegisterIPv4,
-					Transport:   models.TransportProtocol_TCP,
-					Port:        int32(context.SBIPort),
-				},
-			},
+		name, err := models.NewServiceNameFromValue(nameString)
+		if err != nil {
+			logger.CfgLog.Errorf("invalid service name: %s (not in the list of valid service names)", nameString)
+			continue
 		}
+		ipEndPoint := models.NewIpEndPoint()
+		ipEndPoint.SetIpv4Address(context.RegisterIPv4)
+		ipEndPoint.SetTransport(models.TRANSPORTPROTOCOL_TCP)
+		ipEndPoint.SetPort(int32(context.SBIPort))
+		serviceVersion := models.NewNFServiceVersion(versionUri, version)
+		nfService := models.NewNFService(
+			strconv.Itoa(index),
+			*name,
+			[]models.NFServiceVersion{*serviceVersion},
+			context.UriScheme,
+			models.NFSERVICESTATUS_REGISTERED,
+		)
+		nfService.SetApiPrefix(context.GetIPv4Uri())
+		nfService.SetIpEndPoints([]models.IpEndPoint{*ipEndPoint})
+		context.NfService[*name] = *nfService
 	}
 }
 
 func UDM_Self() *UDMContext {
 	return &udmContext
+}
+
+// SetPlmnList caches the latest home PLMN list received from config polling.
+func (context *UDMContext) SetPlmnList(plmns []models.PlmnId) {
+	context.plmnListLock.Lock()
+	defer context.plmnListLock.Unlock()
+	copied := make([]models.PlmnId, len(plmns))
+	copy(copied, plmns)
+	context.PlmnList = copied
+}
+
+// GetPlmnList returns a copy of the cached home PLMN list.
+func (context *UDMContext) GetPlmnList() []models.PlmnId {
+	context.plmnListLock.RLock()
+	defer context.plmnListLock.RUnlock()
+	copied := make([]models.PlmnId, len(context.PlmnList))
+	copy(copied, context.PlmnList)
+	return copied
 }

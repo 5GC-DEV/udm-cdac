@@ -8,10 +8,7 @@ package httpcallback
 import (
 	"net/http"
 
-	utilLogger "github.com/5GC-DEV/util-cdac/logger"
-	"github.com/5GC-DEV/util-cdac/middleware"
 	"github.com/gin-gonic/gin"
-	"github.com/omec-project/udm/logger"
 )
 
 // Route is the information for every URI.
@@ -28,14 +25,6 @@ type Route struct {
 
 // Routes is the list of the generated Route.
 type Routes []Route
-
-// NewRouter returns a new router
-func NewRouter() *gin.Engine {
-	router := utilLogger.NewGinWithZap(logger.GinLog)
-	router.Use(middleware.IdempotencyMiddleware())
-	AddService(router)
-	return router
-}
 
 func AddService(engine *gin.Engine) *gin.RouterGroup {
 	group := engine.Group("")

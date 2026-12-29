@@ -6,1273 +6,913 @@
 package producer
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/Nudm_SubscriberDataManagement"
-	Nudr "github.com/5GC-DEV/openapi-cdac/Nudr_DataRepository"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	"github.com/antihax/optional"
+	"github.com/google/uuid"
 	udm_context "github.com/omec-project/udm/context"
 	"github.com/omec-project/udm/logger"
 	stats "github.com/omec-project/udm/metrics"
-	"github.com/omec-project/udm/util"
+	"go.uber.org/zap"
 )
 
 const (
 	queryPlmnID            = "plmn-id"
 	querySupportedFeatures = "supported-features"
-	metricAmData           = "am-data"
-	metricIdTranslation    = "id-translation-result"
-	metricSharedData       = "shared-data"
 	metricSmData           = "sm-data"
-	metricSmfSelectData    = "smf-select-data"
 	metricSharedDataSubs   = "shared-data-subscriptions"
 	metricSdmSubs          = "sdm-subscriptions"
-	metricTraceData        = "trace-data"
-	metricUeCtxInSmf       = "ue-context-in-smf-data"
-	errQueryAmDataClose    = "QueryAmData response body cannot close: %+v"
 )
 
+func closeResponseBody(log *zap.SugaredLogger, res *http.Response, operation string) {
+	if res == nil || res.Body == nil {
+		return
+	}
+
+	if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
+		log.Errorf("%s response body cannot close: %+v", operation, rspCloseErr)
+	}
+}
+
+func problemDetailsFromClientError(log *zap.SugaredLogger, res *http.Response, err error) *models.ProblemDetails {
+	problemDetails := utils.ProblemDetailsFromOpenAPIError(res, err)
+	closeResponseBody(log, res, "client error")
+
+	if problemDetails == nil {
+		return nil
+	}
+
+	if res == nil || err.Error() != res.Status {
+		log.Errorln(err.Error())
+		return problemDetails
+	}
+
+	log.Warnln(err)
+	return problemDetails
+}
+
+func getOrCreateUdmUe(supi string) *udm_context.UdmUeContext {
+	udmUe, ok := udm_context.UDM_Self().UdmUeFindBySupi(supi)
+	if ok {
+		return udmUe
+	}
+	return udm_context.UDM_Self().NewUdmUe(supi)
+}
+
+// isNilResponse reports whether response is nil, including a typed nil pointer
+// stored in the interface (which compares != nil).
+func isNilResponse(response any) bool {
+	if response == nil {
+		return true
+	}
+	v := reflect.ValueOf(response)
+	return v.Kind() == reflect.Pointer && v.IsNil()
+}
+
+// responseWithProblemDetails builds the response of a procedure. Problem details take precedence over
+// the response: a procedure that fails may still return a typed nil value (e.g. a nil slice) that does
+// not compare equal to nil once stored in an interface, while a successful procedure may legitimately
+// return an empty collection.
+func responseWithProblemDetails(action, resource string,
+	response any, problemDetails *models.ProblemDetails,
+) *httpwrapper.Response {
+	if problemDetails != nil {
+		stats.IncrementUdmSubscriberDataManagementStats(action, resource, "FAILURE")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
+	}
+
+	if !isNilResponse(response) {
+		stats.IncrementUdmSubscriberDataManagementStats(action, resource, "SUCCESS")
+		return httpwrapper.NewResponse(http.StatusOK, nil, response)
+	}
+
+	stats.IncrementUdmSubscriberDataManagementStats(action, resource, "FAILURE")
+	return httpwrapper.NewResponse(http.StatusForbidden, nil, utils.ProblemDetailsUnspecified())
+}
+
+func createResponseWithProblemDetails(resource string, header http.Header,
+	response any, problemDetails *models.ProblemDetails,
+) *httpwrapper.Response {
+	if problemDetails != nil {
+		stats.IncrementUdmSubscriberDataManagementStats("create", resource, "FAILURE")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
+	}
+
+	if !isNilResponse(response) {
+		stats.IncrementUdmSubscriberDataManagementStats("create", resource, "SUCCESS")
+		return httpwrapper.NewResponse(http.StatusCreated, header, response)
+	}
+
+	stats.IncrementUdmSubscriberDataManagementStats("create", resource, "FAILURE")
+	return httpwrapper.NewResponse(http.StatusNotFound, nil, nil)
+}
+
+func deleteResponseWithProblemDetails(resource string, problemDetails *models.ProblemDetails) *httpwrapper.Response {
+	if problemDetails != nil {
+		stats.IncrementUdmSubscriberDataManagementStats("delete", resource, "FAILURE")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
+	}
+
+	stats.IncrementUdmSubscriberDataManagementStats("delete", resource, "SUCCESS")
+	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
+}
+
+func subscriptionCreationProblemDetails(res *http.Response) *models.ProblemDetails {
+	if res != nil && res.StatusCode == http.StatusNotFound {
+		return utils.ProblemDetailsDataNotFound()
+	}
+
+	return utils.ProblemDetailsWithCause(
+		"Not implemented",
+		http.StatusNotImplemented,
+		"",
+		utils.CauseUnsupportedResourceUri,
+	)
+}
+
 func HandleGetAmDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetAmData")
+	logger.SdmLog.Debugln("handle GetAmData")
 	supi := request.Params["supi"]
 	plmnID := request.Query.Get(queryPlmnID)
 	supportedFeatures := request.Query.Get(querySupportedFeatures)
 	response, problemDetails := getAmDataProcedure(supi, plmnID, supportedFeatures)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricAmData, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricAmData, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", metricAmData, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("get", "am-data", response, problemDetails)
 }
 
 // GetAmDataProcedure
 func getAmDataProcedure(supi string, plmnID string, supportedFeatures string) (
 	response *models.AccessAndMobilitySubscriptionData, problemDetails *models.ProblemDetails,
 ) {
-	var queryAmDataParamOpts Nudr.QueryAmDataParamOpts
-	queryAmDataParamOpts.SupportedFeatures = optional.NewString(supportedFeatures)
-
 	clientAPI, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
-
-	accessAndMobilitySubscriptionDataResp, res, err := clientAPI.AccessAndMobilitySubscriptionDataDocumentApi.
-		QueryAmData(context.Background(), supi, plmnID, &queryAmDataParamOpts)
+	apiQueryAmDataRequest := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.
+		QueryAmData(context.Background(), supi, plmnID)
+	apiQueryAmDataRequest = apiQueryAmDataRequest.SupportedFeatures(supportedFeatures)
+	accessAndMobilitySubscriptionDataResp, res, err := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.
+		QueryAmDataExecute(apiQueryAmDataRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Errorln(err.Error())
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Errorln(err.Error())
-		} else {
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return nil, problemDetails
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf(errQueryAmDataClose, rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "QueryAmData")
 
 	if res.StatusCode == http.StatusOK {
-		udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-		udmUe.SetAMSubsriptionData(&accessAndMobilitySubscriptionDataResp)
-		return &accessAndMobilitySubscriptionDataResp, nil
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-		return nil, problemDetails
+		return accessAndMobilitySubscriptionDataResp, nil
 	}
+
+	return nil, utils.ProblemDetailsDataNotFound()
 }
 
 func HandleGetIdTranslationResultRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetIdTranslationResultRequest")
+	logger.SdmLog.Debugln("handle GetIdTranslationResultRequest")
 	gpsi := request.Params["gpsi"]
 	response, problemDetails := getIdTranslationResultProcedure(gpsi)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricIdTranslation, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricIdTranslation, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", metricIdTranslation, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("get", "id-translation-result", response, problemDetails)
 }
 
 func getIdTranslationResultProcedure(gpsi string) (response *models.IdTranslationResult,
 	problemDetails *models.ProblemDetails,
 ) {
-	var idTranslationResult models.IdTranslationResult
-	var getIdentityDataParamOpts Nudr.GetIdentityDataParamOpts
+	idTranslationResult := models.NewIdTranslationResultWithDefaults()
 
 	clientAPI, err := createUDMClientToUDR(gpsi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
-
-	idTranslationResultResp, res, err := clientAPI.QueryIdentityDataBySUPIOrGPSIDocumentApi.GetIdentityData(
-		context.Background(), gpsi, &getIdentityDataParamOpts)
+	apiGetIdentityDataRequest := clientAPI.QueryIdentityDataBySUPIOrGPSIDocumentAPI.GetIdentityData(
+		context.Background(), gpsi)
+	idTranslationResultResp, res, err := clientAPI.QueryIdentityDataBySUPIOrGPSIDocumentAPI.GetIdentityDataExecute(apiGetIdentityDataRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Errorln(err.Error())
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Errorln(err.Error())
-		} else {
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-
-			return nil, problemDetails
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("GetIdentityData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "GetIdentityData")
 
 	if res.StatusCode == http.StatusOK {
 		if idTranslationResultResp.SupiList != nil {
 			// GetCorrespondingSupi get corresponding Supi(here IMSI) matching the given Gpsi from the queried SUPI list from UDR
-			idTranslationResult.Supi = udm_context.GetCorrespondingSupi(idTranslationResultResp)
-			idTranslationResult.Gpsi = gpsi
+			idTranslationResult.SetSupi(udm_context.GetCorrespondingSupi(*idTranslationResultResp))
+			idTranslationResult.SetGpsi(gpsi)
 
-			return &idTranslationResult, nil
-		} else {
-			problemDetails = &models.ProblemDetails{
-				Status: http.StatusNotFound,
-				Cause:  "USER_NOT_FOUND",
-			}
-
-			return nil, problemDetails
-		}
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
+			return idTranslationResult, nil
 		}
 
-		return nil, problemDetails
+		return nil, utils.ProblemDetailsUserNotFound()
 	}
+
+	return nil, utils.ProblemDetailsDataNotFound()
 }
 
 func HandleGetSupiRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetSupiRequest")
+	logger.SdmLog.Debugln("handle GetSupiRequest")
 	supi := request.Params["supi"]
 	plmnID := request.Query.Get(queryPlmnID)
-	dataSetNames := request.Query["dataset-names"]
 	supportedFeatures := request.Query.Get(querySupportedFeatures)
-	response, problemDetails := getSupiProcedure(supi, plmnID, dataSetNames, supportedFeatures)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", "supi", "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", "supi", "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", "supi", "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	response, problemDetails := getSupiProcedure(supi, plmnID, supportedFeatures)
+	return responseWithProblemDetails("get", "supi", response, problemDetails)
 }
 
-func getSupiProcedure(supi string, plmnID string, dataSetNames []string, supportedFeatures string) (
+func getSupiProcedure(supi string, plmnID string, supportedFeatures string) (
 	response *models.SubscriptionDataSets, problemDetails *models.ProblemDetails,
 ) {
 	clientAPI, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	response = &models.SubscriptionDataSets{}
+	subscriptionDataSets := models.NewSubscriptionDataSets()
+	var ueContextInSmfDataResp models.UeContextInSmfData
+	pduSessionMap := make(map[string]models.PduSession)
+	var pgwInfoArray []models.PgwInfo
 
-	// 1. Access and Mobility Data
-	if prob := fetchAmData(clientAPI, supi, plmnID, supportedFeatures, response); prob != nil {
-		return nil, prob
+	apiQueryAmDataRequest := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.QueryAmData(
+		context.Background(), supi, plmnID)
+	apiQueryAmDataRequest = apiQueryAmDataRequest.SupportedFeatures(supportedFeatures)
+	amData, res1, err1 := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.QueryAmDataExecute(apiQueryAmDataRequest)
+	if err1 != nil {
+		return nil, problemDetailsFromClientError(logger.SdmLog, res1, err1)
+	}
+	defer closeResponseBody(logger.SdmLog, res1, "QueryAmData")
+	if res1.StatusCode == http.StatusOK {
+		if amData == nil {
+			return nil, utils.ProblemDetailsWithCause(
+				"Data not found",
+				http.StatusNotFound,
+				"access and mobility subscription data is empty",
+				utils.CauseDataNotFound,
+			)
+		}
+		subscriptionDataSets.SetAmData(*amData)
 	}
 
-	// 2. SMF Selection Data
-	if prob := fetchSmfSelectData(clientAPI, supi, plmnID, supportedFeatures, response); prob != nil {
-		return nil, prob
+	if res1.StatusCode != http.StatusOK {
+		return nil, utils.ProblemDetailsDataNotFound()
 	}
 
-	// 3. Trace Data
-	if prob := fetchTraceData(clientAPI, supi, plmnID, response); prob != nil {
-		return nil, prob
+	apiQuerySmfSelectDataRequest := clientAPI.SMFSelectionSubscriptionDataDocumentAPI.QuerySmfSelectData(context.Background(),
+		supi, plmnID)
+	apiQuerySmfSelectDataRequest = apiQuerySmfSelectDataRequest.SupportedFeatures(supportedFeatures)
+	smfSelData, res2, err2 := clientAPI.SMFSelectionSubscriptionDataDocumentAPI.QuerySmfSelectDataExecute(apiQuerySmfSelectDataRequest)
+	if err2 != nil {
+		return nil, problemDetailsFromClientError(logger.SdmLog, res2, err2)
+	}
+	defer closeResponseBody(logger.SdmLog, res2, "QuerySmfSelectData")
+	if res2.StatusCode == http.StatusOK {
+		if smfSelData == nil {
+			return nil, utils.ProblemDetailsWithCause(
+				"Data not found",
+				http.StatusNotFound,
+				"smf selection subscription data is empty",
+				utils.CauseDataNotFound,
+			)
+		}
+		subscriptionDataSets.SetSmfSelData(*smfSelData)
 	}
 
-	// 4. Session Management Data
-	if prob := fetchSmData(clientAPI, supi, plmnID, response); prob != nil {
-		return nil, prob
+	if res2.StatusCode != http.StatusOK {
+		return nil, utils.ProblemDetailsDataNotFound()
 	}
 
-	// 5. UE Context in SMF Data
-	if prob := fetchUeContextInSmfData(clientAPI, supi, supportedFeatures, response); prob != nil {
-		return nil, prob
+	apiQueryTraceDataRequest := clientAPI.TraceDataDocumentAPI.QueryTraceData(
+		context.Background(), supi, plmnID)
+	traceData, res3, err3 := clientAPI.TraceDataDocumentAPI.QueryTraceDataExecute(apiQueryTraceDataRequest)
+	if err3 != nil {
+		return nil, problemDetailsFromClientError(logger.SdmLog, res3, err3)
+	}
+	defer closeResponseBody(logger.SdmLog, res3, "QueryTraceData")
+	if res3.StatusCode == http.StatusOK {
+		if traceData == nil || traceData.TraceData == nil {
+			return nil, utils.ProblemDetailsWithCause(
+				"Data not found",
+				http.StatusNotFound,
+				"trace data response is empty",
+				utils.CauseDataNotFound,
+			)
+		}
+		subscriptionDataSets.SetTraceData(*traceData.TraceData)
 	}
 
-	return response, nil
-}
+	if res3.StatusCode != http.StatusOK {
+		return nil, utils.ProblemDetailsDataNotFound()
+	}
 
-// Update handleUdrResponse: Remove the internal defer Close() so it doesn't conflict
-func handleUdrResponse(res *http.Response, err error, contextStr string) *models.ProblemDetails {
+	apiQuerySmDataRequest := clientAPI.SessionManagementSubscriptionDataAPI.
+		QuerySmData(context.Background(), supi, plmnID)
+	apiQuerySmDataRequest = apiQuerySmDataRequest.SupportedFeatures(supportedFeatures)
+	sessionManagementSubscriptionData, res4, err4 := clientAPI.SessionManagementSubscriptionDataAPI.
+		QuerySmDataExecute(apiQuerySmDataRequest)
+	if err4 != nil {
+		return nil, problemDetailsFromClientError(logger.SdmLog, res4, err4)
+	}
+	defer closeResponseBody(logger.SdmLog, res4, "QuerySmData")
+	if res4.StatusCode == http.StatusOK {
+		udmUe := getOrCreateUdmUe(supi)
+
+		individualSmSubsData, smProblemDetails := individualSmSubsDataFromResponse(sessionManagementSubscriptionData)
+		if smProblemDetails != nil {
+			return nil, smProblemDetails
+		}
+
+		smData, _, _, _ := udm_context.UDM_Self().ManageSmData(individualSmSubsData, "", "")
+		udmUe.SetSMSubsData(smData)
+		subscriptionDataSets.SetSmData(*sessionManagementSubscriptionData)
+	}
+
+	if res4.StatusCode != http.StatusOK {
+		return nil, utils.ProblemDetailsDataNotFound()
+	}
+
+	apiQuerySmfRegListRequest := clientAPI.SMFRegistrationsCollectionAPI.QuerySmfRegList(
+		context.Background(), supi)
+	apiQuerySmfRegListRequest = apiQuerySmfRegListRequest.SupportedFeatures(supportedFeatures)
+	pdusess, res, err := clientAPI.SMFRegistrationsCollectionAPI.QuerySmfRegListExecute(apiQuerySmfRegListRequest)
 	if err != nil {
-		if res == nil || err.Error() != res.Status {
-			logger.SdmLog.Errorln(err.Error())
-			return util.ProblemDetailsSystemFailure(err.Error())
-		}
-		return &models.ProblemDetails{
-			Status: int32(res.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	if res == nil || res.StatusCode != http.StatusOK {
-		return &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-	}
-	return nil
-}
-
-func fetchAmData(client *Nudr.APIClient, supi, plmn, feat string, ds *models.SubscriptionDataSets) *models.ProblemDetails {
-	opts := &Nudr.QueryAmDataParamOpts{SupportedFeatures: optional.NewString(feat)}
-	data, res, err := client.AccessAndMobilitySubscriptionDataDocumentApi.QueryAmData(context.Background(), supi, plmn, opts)
-	if res != nil {
-		defer func() {
-			if cerr := res.Body.Close(); cerr != nil {
-				logger.SdmLog.Errorf("QueryAmData response body cannot close: %+v", cerr)
-			}
-		}()
-	}
-	if prob := handleUdrResponse(res, err, "QueryAmData"); prob != nil {
-		return prob
-	}
-
-	udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-	udmUe.SetAMSubsriptionData(&data)
-	ds.AmData = &data
-	return nil
-}
-
-func fetchSmfSelectData(client *Nudr.APIClient, supi, plmn, feat string, ds *models.SubscriptionDataSets) *models.ProblemDetails {
-	opts := &Nudr.QuerySmfSelectDataParamOpts{SupportedFeatures: optional.NewString(feat)}
-	data, res, err := client.SMFSelectionSubscriptionDataDocumentApi.QuerySmfSelectData(context.Background(), supi, plmn, opts)
-	if res != nil {
-		defer func() {
-			if cerr := res.Body.Close(); cerr != nil {
-				logger.SdmLog.Errorf("QuerySmfSelectData response body cannot close: %+v", cerr)
-			}
-		}()
-	}
-	if prob := handleUdrResponse(res, err, "QuerySmfSelectData"); prob != nil {
-		return prob
-	}
-
-	udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-	udmUe.SetSmfSelectionSubsData(&data)
-	ds.SmfSelData = &data
-	return nil
-}
-
-func fetchTraceData(client *Nudr.APIClient, supi, plmn string, ds *models.SubscriptionDataSets) *models.ProblemDetails {
-	data, res, err := client.TraceDataDocumentApi.QueryTraceData(context.Background(), supi, plmn, nil)
-	if res != nil {
-		defer func() {
-			if cerr := res.Body.Close(); cerr != nil {
-				logger.SdmLog.Errorf("QueryTraceData response body cannot close: %+v", cerr)
-			}
-		}()
-	}
-	if prob := handleUdrResponse(res, err, "QueryTraceData"); prob != nil {
-		return prob
-	}
-
-	udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-	udmUe.TraceData = &data
-	udmUe.TraceDataResponse.TraceData = &data
-	ds.TraceData = &data
-	return nil
-}
-
-func fetchSmData(client *Nudr.APIClient, supi, plmn string, ds *models.SubscriptionDataSets) *models.ProblemDetails {
-	data, res, err := client.SessionManagementSubscriptionDataApi.QuerySmData(context.Background(), supi, plmn, nil)
-	if res != nil {
-		defer func() {
-			if cerr := res.Body.Close(); cerr != nil {
-				logger.SdmLog.Errorf("QuerySmData response body cannot close: %+v", cerr)
-			}
-		}()
-	}
-	if prob := handleUdrResponse(res, err, "QuerySmData"); prob != nil {
-		return prob
-	}
-
-	udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-	// Fix dogsled: Check the return values instead of using 3 blank identifiers
-	smData, snssai, dnnByDnn, allDnns := udm_context.UDM_Self().ManageSmData(data, "", "")
-	_ = snssai   // bypass unused if necessary
-	_ = dnnByDnn // bypass unused if necessary
-	_ = allDnns  // bypass unused if necessary
-
-	udmUe.SetSMSubsData(smData)
-	ds.SmData = data
-	return nil
-}
-
-func fetchUeContextInSmfData(client *Nudr.APIClient, supi, feat string, ds *models.SubscriptionDataSets) *models.ProblemDetails {
-	opts := &Nudr.QuerySmfRegListParamOpts{SupportedFeatures: optional.NewString(feat)}
-	pdusess, res, err := client.SMFRegistrationsCollectionApi.QuerySmfRegList(context.Background(), supi, opts)
-
-	// FIX: bodyclose violation
-	if res != nil {
-		defer func() {
-			if cerr := res.Body.Close(); cerr != nil {
-				logger.SdmLog.Errorf("QuerySmfRegList response body cannot close: %+v", cerr)
-			}
-		}()
-	}
-
-	if prob := handleUdrResponse(res, err, "QuerySmfRegList"); prob != nil {
-		return prob
-	}
-
-	ueCtx := &models.UeContextInSmfData{
-		PduSessions: make(map[string]models.PduSession),
-		PgwInfo:     []models.PgwInfo{},
-	}
+	defer closeResponseBody(logger.SdmLog, res, "QuerySmfRegList")
 
 	for _, element := range pdusess {
-		pduSession := models.PduSession{
-			Dnn:           element.Dnn,
-			SmfInstanceId: element.SmfInstanceId,
-			PlmnId:        element.PlmnId,
-		}
-		ueCtx.PduSessions[strconv.Itoa(int(element.PduSessionId))] = pduSession
+		pduSession := models.NewPduSession(element.GetDnn(), element.GetSmfInstanceId(), element.GetPlmnId())
+		pduSessionMap[strconv.Itoa(int(element.GetPduSessionId()))] = *pduSession
+	}
+	ueContextInSmfDataResp.SetPduSessions(pduSessionMap)
 
-		pgwInfo := models.PgwInfo{
-			Dnn:     element.Dnn,
-			PgwFqdn: element.PgwFqdn,
-			PlmnId:  element.PlmnId,
-		}
-		ueCtx.PgwInfo = append(ueCtx.PgwInfo, pgwInfo)
+	for _, element := range pdusess {
+		pgwInfo := models.NewPgwInfo(element.GetDnn(), element.GetPgwFqdn())
+		pgwInfo.SetPlmnId(element.GetPlmnId())
+		pgwInfoArray = append(pgwInfoArray, *pgwInfo)
+	}
+	ueContextInSmfDataResp.SetPgwInfo(pgwInfoArray)
+
+	if (res.StatusCode == http.StatusOK) && (res1.StatusCode == http.StatusOK) &&
+		(res2.StatusCode == http.StatusOK) && (res3.StatusCode == http.StatusOK) &&
+		(res4.StatusCode == http.StatusOK) {
+		subscriptionDataSets.SetUecSmfData(ueContextInSmfDataResp)
+		return subscriptionDataSets, nil
 	}
 
-	udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-	udmUe.UeCtxtInSmfData = ueCtx
-	ds.UecSmfData = ueCtx
-	return nil
+	return nil, utils.ProblemDetailsDataNotFound()
 }
 
 func HandleGetSharedDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetSharedData")
+	logger.SdmLog.Debugln("handle GetSharedData")
 	sharedDataIds := request.Query["sharedDataIds"]
 	supportedFeatures := request.Query.Get(querySupportedFeatures)
 	response, problemDetails := getSharedDataProcedure(sharedDataIds, supportedFeatures)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricSharedData, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricSharedData, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", metricSharedData, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("get", "shared-data", response, problemDetails)
 }
 
 func getSharedDataProcedure(sharedDataIds []string, supportedFeatures string) (
-	response []models.SharedData, problemDetails *models.ProblemDetails,
+	response []models.SharedDataUdm, problemDetails *models.ProblemDetails,
 ) {
 	clientAPI, err := createUDMClientToUDR("")
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	var getSharedDataParamOpts Nudr.GetSharedDataParamOpts
-	getSharedDataParamOpts.SupportedFeatures = optional.NewString(supportedFeatures)
-
-	sharedDataResp, res, err := clientAPI.RetrievalOfSharedDataApi.GetSharedData(context.Background(), sharedDataIds,
-		&getSharedDataParamOpts)
+	apiGetSharedDataRequest := clientAPI.RetrievalOfSharedDataAPI.GetSharedData(context.Background())
+	apiGetSharedDataRequest = apiGetSharedDataRequest.SharedDataIds(sharedDataIds)
+	apiGetSharedDataRequest = apiGetSharedDataRequest.SupportedFeatures(supportedFeatures)
+	sharedDataResp, res, err := clientAPI.RetrievalOfSharedDataAPI.GetSharedDataExecute(apiGetSharedDataRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			logger.SdmLog.Warnln(err)
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-
-			return nil, problemDetails
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("GetShareData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "GetSharedData")
 
 	if res.StatusCode == http.StatusOK {
 		udm_context.UDM_Self().SharedSubsDataMap = udm_context.MappingSharedData(sharedDataResp)
 		sharedData := udm_context.ObtainRequiredSharedData(sharedDataIds, sharedDataResp)
 		return sharedData, nil
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-		return nil, problemDetails
 	}
+
+	return nil, utils.ProblemDetailsDataNotFound()
 }
 
 func HandleGetSmDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetSmData")
+	logger.SdmLog.Debugln("handle GetSmData")
 	supi := request.Params["supi"]
 	plmnID := request.Query.Get(queryPlmnID)
-	Dnn := request.Query.Get("dnn")
-	Snssai := request.Query.Get("single-nssai")
-	supportedFeatures := request.Query.Get(querySupportedFeatures)
-	response, problemDetails := getSmDataProcedure(supi, plmnID, Dnn, Snssai, supportedFeatures)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricSmData, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricSmData, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", metricSmData, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
-}
-
-// selectSmDataResponse determines which subset of Session Management data to return
-// based on the presence of Snssai and Dnn query parameters.
-func selectSmDataResponse(ue *udm_context.UdmUeContext, snssai, dnn, snssaiKey string, dnnConfigs []models.DnnConfiguration, allDnns []map[string]models.DnnConfiguration) interface{} {
-	// Acquire a read lock to safely access the UE context data
-	ue.SmSubsDataLock.RLock()
-	defer ue.SmSubsDataLock.RUnlock()
-
-	switch {
-	// Case 1: Neither Snssai nor Dnn provided - return all DNN configurations across all slices
-	case snssai == "" && dnn == "":
-		return allDnns
-
-	// Case 2: Only Snssai provided - return all DNN configurations for that specific slice
-	case snssai != "" && dnn == "":
-		return ue.SessionManagementSubsData[snssaiKey].DnnConfigurations
-
-	// Case 3: Only Dnn provided - return configurations for that DNN across all slices where it exists
-	case snssai == "" && dnn != "":
-		return dnnConfigs
-
-	// Case 4: Both Snssai and Dnn provided - return a flat list of matching subscription data
-	case snssai != "" && dnn != "":
-		rspSMSubDataList := make([]models.SessionManagementSubscriptionData, 0, len(ue.SessionManagementSubsData))
-		for _, eachSMSubData := range ue.SessionManagementSubsData {
-			rspSMSubDataList = append(rspSMSubDataList, eachSMSubData)
+	dnn := request.Query.Get("dnn")
+	snssai := request.Query.Get("single-nssai")
+	if snssai == "" {
+		parsedSnssai := models.NewSnssaiWithDefaults()
+		hasSingleSnssai := false
+		if sst := request.Query.Get("single-nssai[sst]"); sst != "" {
+			sstValue, err := strconv.ParseInt(sst, 10, 32)
+			if err != nil {
+				problemDetails := utils.ProblemDetailsSystemFailure(err.Error())
+				stats.IncrementUdmSubscriberDataManagementStats("get", metricSmData, "FAILURE")
+				return httpwrapper.NewResponse(http.StatusBadRequest, nil, problemDetails)
+			}
+			parsedSnssai.SetSst(int32(sstValue))
+			hasSingleSnssai = true
 		}
-		return rspSMSubDataList
-
-	// Default: Return the full map of session management subscription data
-	default:
-		return ue.SessionManagementSubsData
+		if sd := request.Query.Get("single-nssai[sd]"); sd != "" {
+			parsedSnssai.SetSd(sd)
+			hasSingleSnssai = true
+		}
+		if hasSingleSnssai {
+			encodedSnssai, err := json.Marshal(parsedSnssai)
+			if err != nil {
+				problemDetails := utils.ProblemDetailsSystemFailure(err.Error())
+				stats.IncrementUdmSubscriberDataManagementStats("get", metricSmData, "FAILURE")
+				return httpwrapper.NewResponse(http.StatusInternalServerError, nil, problemDetails)
+			}
+			snssai = string(encodedSnssai)
+		}
 	}
+	supportedFeatures := request.Query.Get(querySupportedFeatures)
+	response, problemDetails := getSmDataProcedure(supi, plmnID, dnn, snssai, supportedFeatures)
+	return responseWithProblemDetails("get", metricSmData, response, problemDetails)
 }
 
-// getSmDataProcedure retrieves Session Management subscription data from UDR and filters it.
-func getSmDataProcedure(supi string, plmnID string, Dnn string, Snssai string, supportedFeatures string) (
-	response interface{}, problemDetails *models.ProblemDetails,
+func getSmDataProcedure(supi, plmnID, dnn, snssai, supportedFeatures string) (
+	response any, problemDetails *models.ProblemDetails,
 ) {
-	logger.SdmLog.Infof("getSmDataProcedure: SUPI[%s] PLMNID[%s] DNN[%s] SNssai[%s]", supi, plmnID, Dnn, Snssai)
+	logger.SdmLog.Debugf("getSmDataProcedure: SUPI[%s] PLMNID[%s] DNN[%s] SNssai[%s]", supi, plmnID, dnn, snssai)
 
 	// Step 1: Initialize the UDR Client
 	clientAPI, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	// Step 2: Prepare query options
-	querySmDataParamOpts := Nudr.QuerySmDataParamOpts{
-		SingleNssai: optional.NewInterface(Snssai),
-	}
-
-	// Step 3: Communicate with UDR and handle potential protocol errors
-	sessionResp, res, err := clientAPI.SessionManagementSubscriptionDataApi.
-		QuerySmData(context.Background(), supi, plmnID, &querySmDataParamOpts)
+	var snssaiJson models.Snssai
+	err = json.Unmarshal([]byte(snssai), &snssaiJson)
 	if err != nil {
-		logger.SdmLog.Warnln(err)
-		// If the error matches the response status, it's a protocol-defined error (e.g., 4xx/5xx)
-		if res != nil && err.Error() == res.Status {
-			return nil, &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
+		logger.SdmLog.Errorf("error unmarshaling JSON: %v", err)
+		return nil, utils.ProblemDetailsMalformedRequestSyntax(err.Error())
+	}
+
+	apiQuerySmDataRequest := clientAPI.SessionManagementSubscriptionDataAPI.
+		QuerySmData(context.Background(), supi, plmnID)
+	apiQuerySmDataRequest = apiQuerySmDataRequest.SingleNssai(snssaiJson)
+	apiQuerySmDataRequest = apiQuerySmDataRequest.SupportedFeatures(supportedFeatures)
+	sessionManagementSubscriptionDataResp, res, err := clientAPI.SessionManagementSubscriptionDataAPI.
+		QuerySmDataExecute(apiQuerySmDataRequest)
+	if err != nil && res != nil && res.StatusCode == http.StatusOK {
+		rawBody, bodyErr := io.ReadAll(res.Body)
+		if bodyErr != nil {
+			logger.SdmLog.Warnln(bodyErr)
+		} else {
+			res.Body = io.NopCloser(bytes.NewBuffer(rawBody))
+			var individualSmSubsData []models.SessionManagementSubscriptionData
+			if unmarshalErr := json.Unmarshal(rawBody, &individualSmSubsData); unmarshalErr == nil {
+				fallbackResponse := models.ArrayOfSessionManagementSubscriptionDataAsSmSubsData(&individualSmSubsData)
+				sessionManagementSubscriptionDataResp = &fallbackResponse
+				err = nil
+			} else {
+				logger.SdmLog.Warnln(unmarshalErr)
 			}
 		}
 	}
+	if err != nil {
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
+	}
+	defer closeResponseBody(logger.SdmLog, res, "QuerySmData")
 
-	// Step 5: Validate Response Success
-	if res == nil || res.StatusCode != http.StatusOK {
-		return nil, &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
+	if res.StatusCode == http.StatusOK {
+		udmUe := getOrCreateUdmUe(supi)
+		individualSmSubsData, smProblemDetails := individualSmSubsDataFromResponse(sessionManagementSubscriptionDataResp)
+		if smProblemDetails != nil {
+			return nil, smProblemDetails
+		}
+
+		smData, snssaikey, AllDnnConfigsbyDnn, AllDnns := udm_context.UDM_Self().ManageSmData(
+			individualSmSubsData, snssai, dnn)
+		udmUe.SetSMSubsData(smData)
+
+		var rspSMSubDataList []models.SessionManagementSubscriptionData
+		udmUe.SmSubsDataLock.RLock()
+		for _, eachSMSubData := range udmUe.SessionManagementSubsData {
+			rspSMSubDataList = append(rspSMSubDataList, eachSMSubData)
+		}
+		udmUe.SmSubsDataLock.RUnlock()
+
+		switch {
+		case snssai == "" && dnn == "":
+			return AllDnns, nil
+		case snssai != "" && dnn == "":
+			udmUe.SmSubsDataLock.RLock()
+			defer udmUe.SmSubsDataLock.RUnlock()
+			return udmUe.SessionManagementSubsData[snssaikey].DnnConfigurations, nil
+		case snssai == "" && dnn != "":
+			return AllDnnConfigsbyDnn, nil
+		case snssai != "" && dnn != "":
+			return rspSMSubDataList, nil
+		default:
+			udmUe.SmSubsDataLock.RLock()
+			defer udmUe.SmSubsDataLock.RUnlock()
+			return udmUe.SessionManagementSubsData, nil
 		}
 	}
 
-	// Ensure the response body is closed after processing
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("QuerySmData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
-
-	// Step 6: Update Local UDM Context
-	// NewUdmUe initializes or retrieves the UE context in memory
-	udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-
-	// ManageSmData parses the UDR response into internal structures
-	smData, snssaiKey, allDnnByDnn, allDnns := udm_context.UDM_Self().ManageSmData(sessionResp, Snssai, Dnn)
-	udmUe.SetSMSubsData(smData)
-
-	// Step 7: Select and return the appropriate data subset via the helper
-	return selectSmDataResponse(udmUe, Snssai, Dnn, snssaiKey, allDnnByDnn, allDnns), nil
+	return nil, utils.ProblemDetailsDataNotFound()
 }
 
 func HandleGetNssaiRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetNssai")
+	logger.SdmLog.Debugln("handle GetNssai")
 	supi := request.Params["supi"]
 	plmnID := request.Query.Get(queryPlmnID)
 	supportedFeatures := request.Query.Get(querySupportedFeatures)
 	response, problemDetails := getNssaiProcedure(supi, plmnID, supportedFeatures)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", "nssai", "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", "nssai", "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", "nssai", "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("get", "nssai", response, problemDetails)
 }
 
 func getNssaiProcedure(supi string, plmnID string, supportedFeatures string) (
 	*models.Nssai, *models.ProblemDetails,
 ) {
-	var queryAmDataParamOpts Nudr.QueryAmDataParamOpts
-	queryAmDataParamOpts.SupportedFeatures = optional.NewString(supportedFeatures)
-	var nssaiResp models.Nssai
 	clientAPI, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	accessAndMobilitySubscriptionDataResp, res, err := clientAPI.AccessAndMobilitySubscriptionDataDocumentApi.
-		QueryAmData(context.Background(), supi, plmnID, &queryAmDataParamOpts)
+	apiQueryAmDataRequest := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.
+		QueryAmData(context.Background(), supi, plmnID)
+	apiQueryAmDataRequest = apiQueryAmDataRequest.SupportedFeatures(supportedFeatures)
+	accessAndMobilitySubscriptionDataResp, res, err := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.
+		QueryAmDataExecute(apiQueryAmDataRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			logger.SdmLog.Warnln(err)
-			problemDetails := &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-
-			return nil, problemDetails
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf(errQueryAmDataClose, rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "QueryAmData")
 
-	nssaiResp = *accessAndMobilitySubscriptionDataResp.Nssai
-
-	if res.StatusCode == http.StatusOK {
-		udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-		udmUe.Nssai = &nssaiResp
-		return udmUe.Nssai, nil
-	} else {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
+	if accessAndMobilitySubscriptionDataResp == nil || !accessAndMobilitySubscriptionDataResp.Nssai.IsSet() || accessAndMobilitySubscriptionDataResp.Nssai.Get() == nil {
+		problemDetails := utils.ProblemDetailsDataNotFound()
+		problemDetails.SetDetail("nssai not found in access and mobility subscription data")
 		return nil, problemDetails
 	}
+
+	if res != nil && res.StatusCode == http.StatusOK {
+		return accessAndMobilitySubscriptionDataResp.Nssai.Get(), nil
+	}
+
+	return nil, utils.ProblemDetailsDataNotFound()
 }
 
 func HandleGetSmfSelectDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetSmfSelectData")
+	logger.SdmLog.Debugln("handle GetSmfSelectData")
 	supi := request.Params["supi"]
 	plmnID := request.Query.Get(queryPlmnID)
 	supportedFeatures := request.Query.Get(querySupportedFeatures)
 	response, problemDetails := getSmfSelectDataProcedure(supi, plmnID, supportedFeatures)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricSmfSelectData, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricSmfSelectData, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", metricSmfSelectData, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("get", "smf-select-data", response, problemDetails)
 }
 
 func getSmfSelectDataProcedure(supi string, plmnID string, supportedFeatures string) (
 	response *models.SmfSelectionSubscriptionData, problemDetails *models.ProblemDetails,
 ) {
-	var querySmfSelectDataParamOpts Nudr.QuerySmfSelectDataParamOpts
-	querySmfSelectDataParamOpts.SupportedFeatures = optional.NewString(supportedFeatures)
-	var body models.SmfSelectionSubscriptionData
-
 	clientAPI, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	udm_context.UDM_Self().CreateSmfSelectionSubsDataforUe(supi, body)
-
-	smfSelectionSubscriptionDataResp, res, err := clientAPI.SMFSelectionSubscriptionDataDocumentApi.
-		QuerySmfSelectData(context.Background(), supi, plmnID, &querySmfSelectDataParamOpts)
+	apiQuerySmfSelectDataRequest := clientAPI.SMFSelectionSubscriptionDataDocumentAPI.
+		QuerySmfSelectData(context.Background(), supi, plmnID)
+	apiQuerySmfSelectDataRequest = apiQuerySmfSelectDataRequest.SupportedFeatures(supportedFeatures)
+	smfSelectionSubscriptionDataResp, res, err := clientAPI.SMFSelectionSubscriptionDataDocumentAPI.
+		QuerySmfSelectDataExecute(apiQuerySmfSelectDataRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			logger.SdmLog.Warnln(err)
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return nil, problemDetails
-		}
-		return
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("QuerySmfSelectData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "QuerySmfSelectData")
 
 	if res.StatusCode == http.StatusOK {
-		udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-		udmUe.SetSmfSelectionSubsData(&smfSelectionSubscriptionDataResp)
-		return udmUe.SmfSelSubsData, nil
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-		return nil, problemDetails
+		return smfSelectionSubscriptionDataResp, nil
 	}
+
+	return nil, utils.ProblemDetailsDataNotFound()
 }
 
 func HandleSubscribeToSharedDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle SubscribeToSharedData")
+	logger.SdmLog.Debugln("handle SubscribeToSharedData")
 	sdmSubscription := request.Body.(models.SdmSubscription)
-	header, response, problemDetails := subscribeToSharedDataProcedure(&sdmSubscription)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("create", metricSharedDataSubs, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusCreated, header, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("create", metricSharedDataSubs, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	} else {
-		stats.IncrementUdmSubscriberDataManagementStats("create", metricSharedDataSubs, "FAILURE")
-		return httpwrapper.NewResponse(http.StatusNotFound, nil, nil)
-	}
+	header, response := subscribeToSharedDataProcedure(&sdmSubscription)
+	return createResponseWithProblemDetails(metricSharedDataSubs, header, response, nil)
 }
 
+// subscribeToSharedDataProcedure creates a shared data subscription. Shared data subscriptions are
+// owned by the UDM (there is no Nudr_DR resource for them), so the subscription is stored locally.
+// NOTE: the UDM does not yet monitor shared data for changes, so no notification is sent to the
+// callbackReference of these subscriptions; only the subscription lifecycle is handled.
 func subscribeToSharedDataProcedure(sdmSubscription *models.SdmSubscription) (
-	header http.Header, response *models.SdmSubscription, problemDetails *models.ProblemDetails,
+	header http.Header, response *models.SdmSubscription,
 ) {
-	cfg := Nudm_SubscriberDataManagement.NewConfiguration()
-	udmClientAPI := Nudm_SubscriberDataManagement.NewAPIClient(cfg)
+	subscription := *sdmSubscription
+	subscriptionID := uuid.NewString()
+	subscription.SetSubscriptionId(subscriptionID)
+	udm_context.UDM_Self().CreateSubstoNotifSharedData(subscriptionID, &subscription)
 
-	sdmSubscriptionResp, res, err := udmClientAPI.SubscriptionCreationForSharedDataApi.SubscribeToSharedData(
-		context.Background(), *sdmSubscription)
-	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return nil, nil, problemDetails
-		}
-	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("SubscribeToSharedData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
-
-	switch res.StatusCode {
-	case http.StatusCreated:
-		header = make(http.Header)
-		udm_context.UDM_Self().CreateSubstoNotifSharedData(sdmSubscriptionResp.SubscriptionId, &sdmSubscriptionResp)
-		reourceUri := udm_context.UDM_Self().GetSDMUri() + "//shared-data-subscriptions/" + sdmSubscriptionResp.SubscriptionId
-		header.Set("Location", reourceUri)
-		return header, &sdmSubscriptionResp, nil
-	case http.StatusNotFound:
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-
-		return nil, nil, problemDetails
-	default:
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotImplemented,
-			Cause:  "UNSUPPORTED_RESOURCE_URI",
-		}
-
-		return nil, nil, problemDetails
-	}
+	header = make(http.Header)
+	header.Set("Location", udm_context.UDM_Self().GetSDMUri()+"/shared-data-subscriptions/"+subscriptionID)
+	created := subscription
+	return header, &created
 }
 
 func HandleSubscribeRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle Subscribe")
+	logger.SdmLog.Debugln("handle Subscribe")
 	sdmSubscription := request.Body.(models.SdmSubscription)
-	supi := request.Params["supi"]
-	header, response, problemDetails := subscribeProcedure(&sdmSubscription, supi)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("create", metricSdmSubs, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusCreated, header, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("create", metricSdmSubs, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	} else {
-		stats.IncrementUdmSubscriberDataManagementStats("create", metricSdmSubs, "FAILURE")
-		return httpwrapper.NewResponse(http.StatusNotFound, nil, nil)
-	}
+	ueId := request.Params["ueId"]
+	header, response, problemDetails := subscribeProcedure(&sdmSubscription, ueId)
+	return createResponseWithProblemDetails(metricSdmSubs, header, response, problemDetails)
 }
 
-func subscribeProcedure(sdmSubscription *models.SdmSubscription, supi string) (
+func subscribeProcedure(sdmSubscription *models.SdmSubscription, ueId string) (
 	header http.Header, response *models.SdmSubscription, problemDetails *models.ProblemDetails,
 ) {
-	clientAPI, err := createUDMClientToUDR(supi)
+	clientAPI, err := createUDMClientToUDR(ueId)
 	if err != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	sdmSubscriptionResp, res, err := clientAPI.SDMSubscriptionsCollectionApi.CreateSdmSubscriptions(
-		context.Background(), supi, *sdmSubscription)
+	apiCreateSdmSubscriptionsRequest := clientAPI.SDMSubscriptionsCollectionAPI.CreateSdmSubscriptions(
+		context.Background(), ueId)
+	apiCreateSdmSubscriptionsRequest = apiCreateSdmSubscriptionsRequest.SdmSubscription(*sdmSubscription)
+	sdmSubscriptionResp, res, err := clientAPI.SDMSubscriptionsCollectionAPI.CreateSdmSubscriptionsExecute(apiCreateSdmSubscriptionsRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			logger.SdmLog.Warnln(err)
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return nil, nil, problemDetails
-		}
+		return nil, nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("CreateSdmSubscriptions response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "CreateSdmSubscriptions")
 
-	switch res.StatusCode {
-	case http.StatusCreated:
+	if res.StatusCode == http.StatusCreated {
 		header = make(http.Header)
-		udmUe, _ := udm_context.UDM_Self().UdmUeFindBySupi(supi)
-		if udmUe == nil {
-			udmUe = udm_context.UDM_Self().NewUdmUe(supi)
-		}
-		udmUe.CreateSubscriptiontoNotifChange(sdmSubscriptionResp.SubscriptionId, &sdmSubscriptionResp)
-		header.Set("Location", udmUe.GetLocationURI2(udm_context.LocationUriSdmSubscription, supi))
-		return header, &sdmSubscriptionResp, nil
-	case http.StatusNotFound:
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-		return nil, nil, problemDetails
-	default:
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotImplemented,
-			Cause:  "UNSUPPORTED_RESOURCE_URI",
-		}
-		return nil, nil, problemDetails
+		udmUe := getOrCreateUdmUe(ueId)
+		udmUe.CreateSubscriptionToNotifChange(sdmSubscriptionResp.GetSubscriptionId(), sdmSubscriptionResp)
+		header.Set("Location", udmUe.GetLocationURI2(udm_context.LocationUriSdmSubscription, ueId)+sdmSubscriptionResp.GetSubscriptionId())
+		return header, sdmSubscriptionResp, nil
 	}
+
+	return nil, nil, subscriptionCreationProblemDetails(res)
 }
 
 func HandleUnsubscribeForSharedDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle UnsubscribeForSharedData")
+	logger.SdmLog.Debugln("handle UnsubscribeForSharedData")
 	subscriptionID := request.Params["subscriptionId"]
 	problemDetails := unsubscribeForSharedDataProcedure(subscriptionID)
-	if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("delete", metricSharedDataSubs, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("delete", metricSharedDataSubs, "SUCCESS")
-	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
+	return deleteResponseWithProblemDetails(metricSharedDataSubs, problemDetails)
 }
 
 func unsubscribeForSharedDataProcedure(subscriptionID string) *models.ProblemDetails {
-	cfg := Nudm_SubscriberDataManagement.NewConfiguration()
-	udmClientAPI := Nudm_SubscriberDataManagement.NewAPIClient(cfg)
-
-	res, err := udmClientAPI.SubscriptionDeletionForSharedDataApi.UnsubscribeForSharedData(
-		context.Background(), subscriptionID)
-	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			logger.SdmLog.Warnln(err)
-			problemDetails := &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return problemDetails
-		}
+	if !udm_context.UDM_Self().DeleteSubstoNotifSharedData(subscriptionID) {
+		return utils.ProblemDetailsWithCause("Subscription not found", http.StatusNotFound, "", utils.CauseSubscriptionNotFound)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("UnsubscribeForSharedData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
-
-	if res.StatusCode == http.StatusNoContent {
-		return nil
-	} else {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-		return problemDetails
-	}
+	return nil
 }
 
 func HandleUnsubscribeRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle Unsubscribe")
-	supi := request.Params["supi"]
+	logger.SdmLog.Debugln("handle Unsubscribe")
+	ueId := request.Params["ueId"]
 	subscriptionID := request.Params["subscriptionId"]
-	problemDetails := unsubscribeProcedure(supi, subscriptionID)
-	if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("delete", metricSdmSubs, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("delete", metricSdmSubs, "SUCCESS")
-	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
+	problemDetails := unsubscribeProcedure(ueId, subscriptionID)
+	return deleteResponseWithProblemDetails(metricSdmSubs, problemDetails)
 }
 
-func unsubscribeProcedure(supi string, subscriptionID string) *models.ProblemDetails {
-	clientAPI, err := createUDMClientToUDR(supi)
+func unsubscribeProcedure(ueId string, subscriptionID string) *models.ProblemDetails {
+	clientAPI, err := createUDMClientToUDR(ueId)
 	if err != nil {
-		return util.ProblemDetailsSystemFailure(err.Error())
+		return utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	res, err := clientAPI.SDMSubscriptionDocumentApi.RemovesdmSubscriptions(context.Background(), "====", subscriptionID)
+	apiRemovesdmSubscriptionsRequest := clientAPI.SDMSubscriptionDocumentAPI.RemovesdmSubscriptions(context.Background(), ueId, subscriptionID)
+	res, err := clientAPI.SDMSubscriptionDocumentAPI.RemovesdmSubscriptionsExecute(apiRemovesdmSubscriptionsRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			logger.SdmLog.Warnln(err)
-			problemDetails := &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return problemDetails
-		}
+		return problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("RemovesdmSubscriptions response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "RemovesdmSubscriptions")
 
 	if res.StatusCode == http.StatusNoContent {
 		return nil
-	} else {
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "USER_NOT_FOUND",
-		}
-		return problemDetails
 	}
+
+	return utils.ProblemDetailsUserNotFound()
 }
 
 func HandleModifyRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle Modify")
+	logger.SdmLog.Debugln("handle Modify")
 	sdmSubsModification := request.Body.(models.SdmSubsModification)
-	supi := request.Params["supi"]
+	ueId := request.Params["ueId"]
 	subscriptionID := request.Params["subscriptionId"]
-	response, problemDetails := modifyProcedure(&sdmSubsModification, supi, subscriptionID)
-	if response != nil {
+	response, problemDetails := modifyProcedure(&sdmSubsModification, ueId, subscriptionID)
+	if response == nil && problemDetails == nil {
 		stats.IncrementUdmSubscriberDataManagementStats("update", metricSdmSubs, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("update", metricSdmSubs, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("update", metricSdmSubs, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("update", metricSdmSubs, response, problemDetails)
 }
 
-func modifyProcedure(sdmSubsModification *models.SdmSubsModification, supi string, subscriptionID string) (
+func buildSdmModificationPatchItems(mod *models.SdmSubsModification) []models.PatchItem {
+	patchItems := make([]models.PatchItem, 0, 3)
+	if mod.HasExpires() {
+		patchItem := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/expires")
+		patchItem.SetValue(mod.GetExpires())
+		patchItems = append(patchItems, *patchItem)
+	}
+	if mod.HasMonitoredResourceUris() {
+		patchItem := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/monitoredResourceUris")
+		patchItem.SetValue(mod.GetMonitoredResourceUris())
+		patchItems = append(patchItems, *patchItem)
+	}
+	if mod.HasExpectedUeBehaviourThresholds() {
+		patchItem := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/expectedUeBehaviourThresholds")
+		patchItem.SetValue(mod.GetExpectedUeBehaviourThresholds())
+		patchItems = append(patchItems, *patchItem)
+	}
+	return patchItems
+}
+
+func modifyProcedure(sdmSubsModification *models.SdmSubsModification, ueId string, subscriptionID string) (
 	response *models.SdmSubscription, problemDetails *models.ProblemDetails,
 ) {
-	clientAPI, err := createUDMClientToUDR(supi)
+	clientAPI, err := createUDMClientToUDR(ueId)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	sdmSubscription := models.SdmSubscription{}
-	body := Nudr.UpdatesdmsubscriptionsParamOpts{
-		SdmSubscription: optional.NewInterface(sdmSubscription),
+	patchItems := buildSdmModificationPatchItems(sdmSubsModification)
+	if len(patchItems) == 0 {
+		// Nothing to modify; treat as a successful no-op and return 204 No Content.
+		return nil, nil
 	}
-	res, err := clientAPI.SDMSubscriptionDocumentApi.Updatesdmsubscriptions(
-		context.Background(), supi, subscriptionID, &body)
+
+	apiModifysdmSubscriptionRequest := clientAPI.SDMSubscriptionDocumentAPI.ModifysdmSubscription(
+		context.Background(), ueId, subscriptionID)
+	apiModifysdmSubscriptionRequest = apiModifysdmSubscriptionRequest.PatchItem(patchItems)
+	patchResult, res, err := clientAPI.SDMSubscriptionDocumentAPI.ModifysdmSubscriptionExecute(apiModifysdmSubscriptionRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return nil, problemDetails
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("Updatesdmsubscriptions response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "ModifysdmSubscription")
 
-	if res.StatusCode == http.StatusOK {
-		return &sdmSubscription, nil
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "USER_NOT_FOUND",
+	switch res.StatusCode {
+	case http.StatusOK:
+		// Per 3GPP TS 29.504, a UDR 200 OK on a PATCH request carries a PatchResult
+		// body. A non-empty failure report means some patches were not applied.
+		if failedOps := patchFailureCount(patchResult); failedOps > 0 {
+			logger.SdmLog.Warnf("UDR modify for subscription %s returned 200 OK with %d failed patch operation(s); local cache not updated", subscriptionID, failedOps)
+			return nil, utils.ProblemDetailsSystemFailure("patch partially applied by UDR")
 		}
+		// 200 OK with a nil or empty PatchResult report means all patch operations succeeded.
+		fallthrough
+	case http.StatusNoContent:
+		// All patches applied successfully. Update the local cache as a best-effort
+		// side-effect; the HTTP response is always 204 regardless of cache state.
+		udmUe, ok := udm_context.UDM_Self().UdmUeFindBySupi(ueId)
+		if !ok {
+			logger.SdmLog.Warnf("UE context not found for %s; local subscription state not updated after successful modify", ueId)
+			return nil, nil
+		}
+		if updatedSub := udmUe.UpdateSubscriptionToNotifChange(subscriptionID, sdmSubsModification); updatedSub == nil {
+			logger.SdmLog.Warnf("subscription %s not found in local cache for %s; local state not updated after successful modify", subscriptionID, ueId)
+		}
+		return nil, nil
 
+	default:
+		return nil, utils.ProblemDetailsSystemFailure(res.Status)
+	}
+}
+
+// patchFailureCount returns the number of PATCH operations reported as failed
+// by UDR in a 200 OK response. Per 3GPP TS 29.504, a nil or empty PatchResult
+// report means all operations succeeded.
+func patchFailureCount(patchResult *models.PatchResult) int {
+	if patchResult == nil {
+		return 0
+	}
+	return len(patchResult.GetReport())
+}
+
+func individualSmSubsDataFromResponse(sessionManagementSubscriptionData *models.SmSubsData) (
+	[]models.SessionManagementSubscriptionData, *models.ProblemDetails,
+) {
+	if sessionManagementSubscriptionData == nil {
+		problemDetails := utils.ProblemDetailsDataNotFound()
+		problemDetails.SetDetail("session management subscription data is empty")
+		return nil, problemDetails
+	}
+
+	switch {
+	case sessionManagementSubscriptionData.ArrayOfSessionManagementSubscriptionData != nil:
+		return *sessionManagementSubscriptionData.ArrayOfSessionManagementSubscriptionData, nil
+	case sessionManagementSubscriptionData.ExtendedSmSubsData != nil:
+		return sessionManagementSubscriptionData.ExtendedSmSubsData.GetIndividualSmSubsData(), nil
+	default:
+		problemDetails := utils.ProblemDetailsDataNotFound()
+		problemDetails.SetDetail("session management subscription data is empty")
 		return nil, problemDetails
 	}
 }
 
 func HandleModifyForSharedDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle ModifyForSharedData")
+	logger.SdmLog.Debugln("handle ModifyForSharedData")
 	sdmSubsModification := request.Body.(models.SdmSubsModification)
-	supi := request.Params["supi"]
 	subscriptionID := request.Params["subscriptionId"]
-	response, problemDetails := modifyForSharedDataProcedure(&sdmSubsModification, supi, subscriptionID)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("update", metricSharedDataSubs, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("update", metricSharedDataSubs, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("update", metricSharedDataSubs, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	response, problemDetails := modifyForSharedDataProcedure(sdmSubsModification, subscriptionID)
+	return responseWithProblemDetails("update", metricSharedDataSubs, response, problemDetails)
 }
 
-func modifyForSharedDataProcedure(sdmSubsModification *models.SdmSubsModification, supi string,
+func modifyForSharedDataProcedure(sdmSubsModification models.SdmSubsModification,
 	subscriptionID string,
 ) (response *models.SdmSubscription, problemDetails *models.ProblemDetails) {
-	clientAPI, err := createUDMClientToUDR(supi)
-	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+	updated := udm_context.UDM_Self().UpdateSubstoNotifSharedData(subscriptionID, &sdmSubsModification)
+	if updated == nil {
+		return nil, utils.ProblemDetailsWithCause("Subscription not found", http.StatusNotFound, "", utils.CauseSubscriptionNotFound)
 	}
-
-	var sdmSubscription models.SdmSubscription
-	sdmSubs := models.SdmSubscription{}
-	body := Nudr.UpdatesdmsubscriptionsParamOpts{
-		SdmSubscription: optional.NewInterface(sdmSubs),
-	}
-
-	res, err := clientAPI.SDMSubscriptionDocumentApi.Updatesdmsubscriptions(
-		context.Background(), supi, subscriptionID, &body)
-	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return nil, problemDetails
-		}
-	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("Updatesdmsubscriptions response body cannot close: %+v", rspCloseErr)
-		}
-	}()
-
-	if res.StatusCode == http.StatusOK {
-		return &sdmSubscription, nil
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "USER_NOT_FOUND",
-		}
-
-		return nil, problemDetails
-	}
+	return updated, nil
 }
 
 func HandleGetTraceDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetTraceData")
+	logger.SdmLog.Debugln("handle GetTraceData")
 	supi := request.Params["supi"]
 	plmnID := request.Query.Get(queryPlmnID)
 	response, problemDetails := getTraceDataProcedure(supi, plmnID)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricTraceData, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricTraceData, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", metricTraceData, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("get", "trace-data", response, problemDetails)
 }
 
 func getTraceDataProcedure(supi string, plmnID string) (
 	response *models.TraceData, problemDetails *models.ProblemDetails,
 ) {
-	var body models.TraceData
-	var queryTraceDataParamOpts Nudr.QueryTraceDataParamOpts
-
 	clientAPI, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	udm_context.UDM_Self().CreateTraceDataforUe(supi, body)
-
-	traceDataRes, res, err := clientAPI.TraceDataDocumentApi.QueryTraceData(
-		context.Background(), supi, plmnID, &queryTraceDataParamOpts)
+	apiQueryTraceDataRequest := clientAPI.TraceDataDocumentAPI.QueryTraceData(
+		context.Background(), supi, plmnID)
+	traceDataRes, res, err := clientAPI.TraceDataDocumentAPI.QueryTraceDataExecute(apiQueryTraceDataRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Warnln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Warnln(err)
-		} else {
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-
-			return nil, problemDetails
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("QueryTraceData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "QueryTraceData")
 
 	if res.StatusCode == http.StatusOK {
-		udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-		udmUe.TraceData = &traceDataRes
-		udmUe.TraceDataResponse.TraceData = &traceDataRes
-
-		return udmUe.TraceDataResponse.TraceData, nil
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "USER_NOT_FOUND",
+		if traceDataRes == nil || traceDataRes.TraceData == nil {
+			return nil, utils.ProblemDetailsWithCause(
+				"Data not found",
+				http.StatusNotFound,
+				"trace data response is empty",
+				utils.CauseDataNotFound,
+			)
 		}
-
-		return nil, problemDetails
+		return traceDataRes.TraceData, nil
 	}
+
+	return nil, utils.ProblemDetailsUserNotFound()
 }
 
 func HandleGetUeContextInSmfDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.SdmLog.Infoln("handle GetUeContextInSmfData")
+	logger.SdmLog.Debugln("handle GetUeContextInSmfData")
 	supi := request.Params["supi"]
 	supportedFeatures := request.Query.Get(querySupportedFeatures)
 	response, problemDetails := getUeContextInSmfDataProcedure(supi, supportedFeatures)
-	if response != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricUeCtxInSmf, "SUCCESS")
-		// status code is based on SPEC, and option headers
-		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmSubscriberDataManagementStats("get", metricUeCtxInSmf, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
-	stats.IncrementUdmSubscriberDataManagementStats("get", metricUeCtxInSmf, "FAILURE")
-	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
+	return responseWithProblemDetails("get", "ue-context-in-smf-data", response, problemDetails)
 }
 
 func getUeContextInSmfDataProcedure(supi string, supportedFeatures string) (
 	response *models.UeContextInSmfData, problemDetails *models.ProblemDetails,
 ) {
-	var body models.UeContextInSmfData
-	var ueContextInSmfData models.UeContextInSmfData
+	ueContextInSmfData := models.NewUeContextInSmfData()
 	var pgwInfoArray []models.PgwInfo
-	var querySmfRegListParamOpts Nudr.QuerySmfRegListParamOpts
-	querySmfRegListParamOpts.SupportedFeatures = optional.NewString(supportedFeatures)
 
 	clientAPI, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
 	pduSessionMap := make(map[string]models.PduSession)
-	udm_context.UDM_Self().CreateUeContextInSmfDataforUe(supi, body)
 
-	pdusess, res, err := clientAPI.SMFRegistrationsCollectionApi.QuerySmfRegList(
-		context.Background(), supi, &querySmfRegListParamOpts)
+	apiQuerySmfRegListRequest := clientAPI.SMFRegistrationsCollectionAPI.QuerySmfRegList(
+		context.Background(), supi)
+	apiQuerySmfRegListRequest = apiQuerySmfRegListRequest.SupportedFeatures(supportedFeatures)
+	pdusess, res, err := clientAPI.SMFRegistrationsCollectionAPI.QuerySmfRegListExecute(apiQuerySmfRegListRequest)
 	if err != nil {
-		if res == nil {
-			logger.SdmLog.Infoln(err)
-		} else if err.Error() != res.Status {
-			logger.SdmLog.Infoln(err)
-		} else {
-			logger.SdmLog.Infoln(err)
-			problemDetails = &models.ProblemDetails{
-				Status: int32(res.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-
-			return nil, problemDetails
-		}
+		return nil, problemDetailsFromClientError(logger.SdmLog, res, err)
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("QuerySmfRegList response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	defer closeResponseBody(logger.SdmLog, res, "QuerySmfRegList")
 
 	for _, element := range pdusess {
-		var pduSession models.PduSession
-		pduSession.Dnn = element.Dnn
-		pduSession.SmfInstanceId = element.SmfInstanceId
-		pduSession.PlmnId = element.PlmnId
-		pduSessionMap[strconv.Itoa(int(element.PduSessionId))] = pduSession
+		pduSession := models.NewPduSession(element.GetDnn(), element.GetSmfInstanceId(), element.GetPlmnId())
+		pduSessionMap[strconv.Itoa(int(element.GetPduSessionId()))] = *pduSession
 	}
-	ueContextInSmfData.PduSessions = pduSessionMap
+	ueContextInSmfData.SetPduSessions(pduSessionMap)
 
 	for _, element := range pdusess {
-		var pgwInfo models.PgwInfo
-		pgwInfo.Dnn = element.Dnn
-		pgwInfo.PgwFqdn = element.PgwFqdn
-		pgwInfo.PlmnId = element.PlmnId
-		pgwInfoArray = append(pgwInfoArray, pgwInfo)
+		pgwInfo := models.NewPgwInfo(element.GetDnn(), element.GetPgwFqdn())
+		pgwInfo.SetPlmnId(element.GetPlmnId())
+		pgwInfoArray = append(pgwInfoArray, *pgwInfo)
 	}
-	ueContextInSmfData.PgwInfo = pgwInfoArray
+	ueContextInSmfData.SetPgwInfo(pgwInfoArray)
 
 	if res.StatusCode == http.StatusOK {
-		udmUe := udm_context.UDM_Self().NewUdmUe(supi)
-		udmUe.UeCtxtInSmfData = &ueContextInSmfData
-		return udmUe.UeCtxtInSmfData, nil
-	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "DATA_NOT_FOUND",
-		}
-		return nil, problemDetails
+		return ueContextInSmfData, nil
 	}
+
+	return nil, utils.ProblemDetailsDataNotFound()
 }

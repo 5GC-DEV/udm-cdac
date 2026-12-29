@@ -13,19 +13,18 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/5GC-DEV/openapi-cdac/Nnrf_NFDiscovery"
-	"github.com/5GC-DEV/openapi-cdac/models"
-	"github.com/antihax/optional"
+	"github.com/5GC-DEV/openapi-cdac/v2/Nnrf_NFDiscovery"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/omec-project/udm/consumer"
 	udmContext "github.com/omec-project/udm/context"
 	"github.com/omec-project/udm/factory"
 	"github.com/omec-project/udm/producer"
 	"github.com/omec-project/udm/service"
-	"github.com/stretchr/testify/assert"
 )
 
 const httpProto10 = "HTTP/1.0"
@@ -44,50 +43,9 @@ func setupTest() {
 
 func TestCheckNRFCachingIsEnabled(t *testing.T) {
 	got := factory.UdmConfig.Configuration.EnableNrfCaching
-	assert.Equal(t, got, true, "NRF Caching is not enabled.")
-}
-
-func TestRegisterNF(t *testing.T) {
-	origRegisterNFInstance := consumer.SendRegisterNFInstance
-	origSearchNFInstances := consumer.SendSearchNFInstances
-	origUpdateNFInstance := consumer.SendUpdateNFInstance
-	defer func() {
-		consumer.SendRegisterNFInstance = origRegisterNFInstance
-		consumer.SendSearchNFInstances = origSearchNFInstances
-		consumer.SendUpdateNFInstance = origUpdateNFInstance
-	}()
-	t.Logf("test case TestRegisterNF")
-	var prof models.NfProfile
-	consumer.SendRegisterNFInstance = func(nrfUri string, nfInstanceId string, profile models.NfProfile) (models.NfProfile, string, string, error) {
-		udrProf := models.NfProfile{
-			UdrInfo: &models.UdrInfo{
-				SupportedDataSets: []models.DataSetId{
-					models.DataSetId_SUBSCRIPTION,
-				},
-			},
-			NfInstanceId: "84343-4343-43-434-343",
-			NfType:       "UDR",
-			NfStatus:     "REGISTERED",
-		}
-		udrProf.HeartBeatTimer = 1
-		t.Logf("test RegisterNFInstance called")
-		return udrProf, "", "", nil
+	if got != true {
+		t.Errorf("NRF Caching is not enabled. got = %v, want = true", got)
 	}
-	consumer.SendSearchNFInstances = func(nrfUri string, targetNfType, requestNfType models.NfType, param *Nnrf_NFDiscovery.SearchNFInstancesParamOpts) (models.SearchResult, error) {
-		t.Logf("test SearchNFInstance called")
-		return models.SearchResult{}, nil
-	}
-	consumer.SendUpdateNFInstance = func(patchItem []models.PatchItem) (nfProfile models.NfProfile, problemDetails *models.ProblemDetails, err error) {
-		return prof, nil, nil
-	}
-	go UDMTest.RegisterNF()
-	service.ConfigPodTrigger <- true
-	time.Sleep(1 * time.Second)
-	assert.Equal(t, service.ConfigPodTrigger != nil, true)
-
-	service.ConfigPodTrigger <- false
-	time.Sleep(1 * time.Second)
-	assert.Equal(t, service.KeepAliveTimer == nil, true)
 }
 
 func TestGetUDRUri(t *testing.T) {
@@ -96,100 +54,46 @@ func TestGetUDRUri(t *testing.T) {
 	callCountSendNfDiscovery := 0
 	origNRFCacheSearchNFInstances := consumer.NRFCacheSearchNFInstances
 	origSendNfDiscoveryToNrf := consumer.SendNfDiscoveryToNrf
-	udrProfile1 := models.NfProfile{
-		UdrInfo: &models.UdrInfo{
-			SupportedDataSets: []models.DataSetId{
-				models.DataSetId_SUBSCRIPTION,
-			},
-		},
-		NfInstanceId: nfInstanceID,
-		NfType:       "UDR",
-		NfStatus:     "REGISTERED",
-	}
+	udrInfo1 := models.NewUdrInfo()
+	udrInfo1.SetSupportedDataSets([]models.DataSetId{models.DATASETID_SUBSCRIPTION})
+	udrProfile1 := models.NewNFProfileDiscovery(nfInstanceID, models.NFTYPE_UDR, models.NFSTATUS_REGISTERED)
+	udrProfile1.SetUdrInfo(*udrInfo1)
 	udrUri1 := "https://10.0.13.1:8090"
 	udrUri2 := "https://20.20.13.1:8090"
-	services1 := []models.NfService{
-		{
-			ServiceInstanceId: "datarepository",
-			ServiceName:       models.ServiceName_NUDR_DR,
-			Versions: &[]models.NfServiceVersion{
-				{
-					ApiFullVersion:  "1",
-					ApiVersionInUri: "versionUri",
-				},
-			},
-			Scheme:          "https",
-			NfServiceStatus: models.NfServiceStatus_REGISTERED,
-			ApiPrefix:       udrUri1,
-			IpEndPoints: &[]models.IpEndPoint{
-				{
-					Ipv4Address: "10.0.13.1",
-					Transport:   models.TransportProtocol_TCP,
-					Port:        8090,
-				},
-			},
-		},
-	}
-	udrProfile1.NfServices = &services1
-	nfInstances1 := []models.NfProfile{
-		udrProfile1,
-	}
-	searchResult1 := models.SearchResult{
-		ValidityPeriod:       7,
-		NfInstances:          nfInstances1,
-		NrfSupportedFeatures: "",
-	}
-	udrProfile2 := models.NfProfile{
-		UdrInfo: &models.UdrInfo{
-			SupportedDataSets: []models.DataSetId{
-				models.DataSetId_SUBSCRIPTION,
-			},
-		},
-		NfInstanceId: "9999-4343-43-434-343",
-		NfType:       "UDR",
-		NfStatus:     "REGISTERED",
-	}
-	services2 := []models.NfService{
-		{
-			ServiceInstanceId: "datarepository",
-			ServiceName:       models.ServiceName_NUDR_DR,
-			Versions: &[]models.NfServiceVersion{
-				{
-					ApiFullVersion:  "1",
-					ApiVersionInUri: "versionUri",
-				},
-			},
-			Scheme:          "https",
-			NfServiceStatus: models.NfServiceStatus_REGISTERED,
-			ApiPrefix:       udrUri2,
-			IpEndPoints: &[]models.IpEndPoint{
-				{
-					Ipv4Address: "10.0.13.1",
-					Transport:   models.TransportProtocol_TCP,
-					Port:        8090,
-				},
-			},
-		},
-	}
-	udrProfile2.NfServices = &services2
-	nfInstances2 := []models.NfProfile{
-		udrProfile2,
-	}
-	searchResult2 := models.SearchResult{
-		ValidityPeriod:       7,
-		NfInstances:          nfInstances2,
-		NrfSupportedFeatures: "",
-	}
+	version1 := models.NewNFServiceVersion("versionUri", "1")
+	ipEndPoint1 := models.NewIpEndPoint()
+	ipEndPoint1.SetIpv4Address("10.0.13.1")
+	ipEndPoint1.SetTransport(models.TRANSPORTPROTOCOL_TCP)
+	ipEndPoint1.SetPort(8090)
+	service1 := models.NewNFService("datarepository", models.SERVICENAME_NUDR_DR, []models.NFServiceVersion{*version1}, models.URISCHEME_HTTPS, models.NFSERVICESTATUS_REGISTERED)
+	service1.SetApiPrefix(udrUri1)
+	service1.SetIpEndPoints([]models.IpEndPoint{*ipEndPoint1})
+	udrProfile1.SetNfServices([]models.NFService{*service1})
+	searchResult1 := models.NewSearchResult(7, []models.NFProfileDiscovery{*udrProfile1})
+	udrInfo2 := models.NewUdrInfo()
+	udrInfo2.SetSupportedDataSets([]models.DataSetId{models.DATASETID_SUBSCRIPTION})
+	udrProfile2 := models.NewNFProfileDiscovery("9999-4343-43-434-343", models.NFTYPE_UDR, models.NFSTATUS_REGISTERED)
+	udrProfile2.SetUdrInfo(*udrInfo2)
+	version2 := models.NewNFServiceVersion("versionUri", "1")
+	ipEndPoint2 := models.NewIpEndPoint()
+	ipEndPoint2.SetIpv4Address("10.0.13.1")
+	ipEndPoint2.SetTransport(models.TRANSPORTPROTOCOL_TCP)
+	ipEndPoint2.SetPort(8090)
+	service2 := models.NewNFService("datarepository", models.SERVICENAME_NUDR_DR, []models.NFServiceVersion{*version2}, models.URISCHEME_HTTPS, models.NFSERVICESTATUS_REGISTERED)
+	service2.SetApiPrefix(udrUri2)
+	service2.SetIpEndPoints([]models.IpEndPoint{*ipEndPoint2})
+	udrProfile2.SetNfServices([]models.NFService{*service2})
+	searchResult2 := models.NewSearchResult(7, []models.NFProfileDiscovery{*udrProfile2})
 	defer func() {
 		consumer.NRFCacheSearchNFInstances = origNRFCacheSearchNFInstances
 		consumer.SendNfDiscoveryToNrf = origSendNfDiscoveryToNrf
 	}()
-	consumer.NRFCacheSearchNFInstances = func(nrfUri string, targetNfType, requestNfType models.NfType, param *Nnrf_NFDiscovery.SearchNFInstancesParamOpts) (models.SearchResult, error) {
+	consumer.NRFCacheSearchNFInstances = func(ctx context.Context, nrfUri string, targetNfType, requestNfType models.NFType, param Nnrf_NFDiscovery.ApiSearchNFInstancesRequest) (*models.SearchResult, error) {
 		t.Logf("test SearchNFInstance called")
 		callCountSearchNFInstances++
 		return searchResult1, nil
 	}
-	consumer.SendNfDiscoveryToNrf = func(nrfUri string, targetNfType, requestNfType models.NfType, param *Nnrf_NFDiscovery.SearchNFInstancesParamOpts) (models.SearchResult, error) {
+	consumer.SendNfDiscoveryToNrf = func(ctx context.Context, nrfUri string, targetNfType, requestNfType models.NFType, param Nnrf_NFDiscovery.ApiSearchNFInstancesRequest) (*models.SearchResult, error) {
 		t.Logf("test SendNfDiscoveryToNrf called")
 		callCountSendNfDiscovery++
 		return searchResult2, nil
@@ -213,7 +117,7 @@ func TestGetUDRUri(t *testing.T) {
 		},
 		{
 			"NRF caching is disabled request is sent to discover UDR",
-			"UDR URI is retrieved from NRF trough the NF discovery process",
+			"UDR URI is retrieved from NRF through the NF discovery process",
 			"https://20.20.13.1:8090",
 			false,
 			0,
@@ -224,9 +128,18 @@ func TestGetUDRUri(t *testing.T) {
 		t.Run(fmt.Sprintf("NRF caching is [%v]", parameters[i].inputEnableNrfCaching), func(t *testing.T) {
 			udmContext.UDM_Self().EnableNrfCaching = parameters[i].inputEnableNrfCaching
 			udrUri := consumer.SendNFInstancesUDR("id", 1)
-			assert.Equal(t, parameters[i].expectedCallCountSearchNFInstances, callCountSearchNFInstances, "NF instance is searched in the cache.")
-			assert.Equal(t, parameters[i].expectedCallCountSendNfDiscovery, callCountSendNfDiscovery, "NF discovery request is sent to NRF.")
-			assert.Equal(t, parameters[i].udrUri, udrUri, "UDR Uri is set.")
+			if callCountSearchNFInstances != parameters[i].expectedCallCountSearchNFInstances {
+				t.Errorf("NF instance search count mismatch. got = %d, want = %d (NF instance is searched in the cache)",
+					callCountSearchNFInstances, parameters[i].expectedCallCountSearchNFInstances)
+			}
+			if callCountSendNfDiscovery != parameters[i].expectedCallCountSendNfDiscovery {
+				t.Errorf("NF discovery request count mismatch. got = %d, want = %d (NF discovery request is sent to NRF)",
+					callCountSendNfDiscovery, parameters[i].expectedCallCountSendNfDiscovery)
+			}
+			if udrUri != parameters[i].udrUri {
+				t.Errorf("UDR URI mismatch. got = %q, want = %q (UDR Uri is set)",
+					udrUri, parameters[i].udrUri)
+			}
 			callCountSendNfDiscovery = 0
 			callCountSearchNFInstances = 0
 		})
@@ -235,24 +148,11 @@ func TestGetUDRUri(t *testing.T) {
 
 func TestCreateSubscriptionSuccess(t *testing.T) {
 	t.Logf("test cases for CreateSubscription")
-	udrProfile := models.NfProfile{
-		UdrInfo: &models.UdrInfo{
-			SupportedDataSets: []models.DataSetId{
-				models.DataSetId_SUBSCRIPTION,
-			},
-		},
-		NfInstanceId: nfInstanceID,
-		NfType:       "UDR",
-		NfStatus:     "REGISTERED",
-	}
-	nfInstances := []models.NfProfile{
-		udrProfile,
-	}
-	searchResult := models.SearchResult{
-		ValidityPeriod:       7,
-		NfInstances:          nfInstances,
-		NrfSupportedFeatures: "",
-	}
+	udrInfo := models.NewUdrInfo()
+	udrInfo.SetSupportedDataSets([]models.DataSetId{models.DATASETID_SUBSCRIPTION})
+	udrProfile := models.NewNFProfileDiscovery(nfInstanceID, models.NFTYPE_UDR, models.NFSTATUS_REGISTERED)
+	udrProfile.SetUdrInfo(*udrInfo)
+	searchResult := models.NewSearchResult(7, []models.NFProfileDiscovery{*udrProfile})
 	stringReader := strings.NewReader("successful!")
 	stringReadCloser := io.NopCloser(stringReader)
 	httpResponse := http.Response{
@@ -271,24 +171,22 @@ func TestCreateSubscriptionSuccess(t *testing.T) {
 		consumer.StoreApiSearchNFInstances = origStoreApiSearchNFInstances
 		consumer.CreateSubscription = origCreateSubscription
 	}()
-	consumer.StoreApiSearchNFInstances = func(*Nnrf_NFDiscovery.NFInstancesStoreApiService, context.Context, models.NfType, models.NfType, *Nnrf_NFDiscovery.SearchNFInstancesParamOpts) (models.SearchResult, *http.Response, error) {
+	consumer.StoreApiSearchNFInstances = func(*Nnrf_NFDiscovery.NFInstancesStoreAPIService, Nnrf_NFDiscovery.ApiSearchNFInstancesRequest) (*models.SearchResult, *http.Response, error) {
 		t.Logf("test SearchNFInstances called")
 		return searchResult, &httpResponse, nil
 	}
-	consumer.CreateSubscription = func(nrfUri string, nrfSubscriptionData models.NrfSubscriptionData) (nrfSubData models.NrfSubscriptionData, problemDetails *models.ProblemDetails, err error) {
+	consumer.CreateSubscription = func(nrfUri string, nrfSubscriptionData models.SubscriptionData) (nrfSubData *models.SubscriptionData, problemDetails *models.ProblemDetails, err error) {
 		t.Logf("test SendCreateSubsription called")
 		callCountSendCreateSubscription++
-		return models.NrfSubscriptionData{
-			NfStatusNotificationUri: "https://:0/nudm-callback/v1/nf-status-notify",
-			ReqNfType:               "UDM",
-			SubscriptionId:          subscriptionID,
-		}, nil, nil
+		subscriptionData := models.NewSubscriptionData("https://:0/nudm-callback/v1/nf-status-notify")
+		subscriptionData.SetReqNfType("UDM")
+		subscriptionData.SetSubscriptionId(subscriptionID)
+		return subscriptionData, nil, nil
 	}
 	// NRF caching is disabled
 	udmContext.UDM_Self().EnableNrfCaching = false
-	param := Nnrf_NFDiscovery.SearchNFInstancesParamOpts{
-		ServiceNames: optional.NewInterface([]models.ServiceName{models.ServiceName_NUDR_DR}),
-	}
+	param := Nnrf_NFDiscovery.ApiSearchNFInstancesRequest{}
+	param = param.ServiceNames([]models.ServiceName{models.SERVICENAME_NUDR_DR})
 	parameters := []struct {
 		expectedError                           error
 		testName                                string
@@ -316,12 +214,20 @@ func TestCreateSubscriptionSuccess(t *testing.T) {
 	}
 	for i := range parameters {
 		t.Run(fmt.Sprintf("CreateSubscription testname %v result %v", parameters[i].testName, parameters[i].result), func(t *testing.T) {
-			_, err := consumer.SendNfDiscoveryToNrf("testNRFUri", "UDR", "UDM", &param)
+			_, err := consumer.SendNfDiscoveryToNrf(context.Background(), "testNRFUri", "UDR", "UDM", param)
 			val, _ := udmContext.UDM_Self().NfStatusSubscriptions.Load(parameters[i].nfInstanceId)
-			assert.Equal(t, val, parameters[i].subscriptionId, "Correct Subscription ID is not stored in the UDM context.")
-			assert.Equal(t, parameters[i].expectedError, err, "SendNfDiscoveryToNrf is failed.")
-			// Subscription is created.
-			assert.Equal(t, parameters[i].expectedCallCountSendCreateSubscription, callCountSendCreateSubscription, "Subscription is not created for NF instance.")
+			if val != parameters[i].subscriptionId {
+				t.Errorf("Subscription ID mismatch. got = %v, want = %v (Correct Subscription ID is not stored in the UDM context)",
+					val, parameters[i].subscriptionId)
+			}
+			if err != parameters[i].expectedError {
+				t.Errorf("SendNfDiscoveryToNrf error mismatch. got = %v, want = %v (SendNfDiscoveryToNrf is failed)",
+					err, parameters[i].expectedError)
+			}
+			if callCountSendCreateSubscription != parameters[i].expectedCallCountSendCreateSubscription {
+				t.Errorf("Subscription creation count mismatch. got = %d, want = %d (Subscription is not created for NF instance)",
+					callCountSendCreateSubscription, parameters[i].expectedCallCountSendCreateSubscription)
+			}
 			callCountSendCreateSubscription = 0
 		})
 	}
@@ -329,31 +235,15 @@ func TestCreateSubscriptionSuccess(t *testing.T) {
 
 func TestCreateSubscriptionFail(t *testing.T) {
 	t.Logf("test cases for CreateSubscription")
-	udrProfile := models.NfProfile{
-		UdrInfo: &models.UdrInfo{
-			SupportedDataSets: []models.DataSetId{
-				models.DataSetId_SUBSCRIPTION,
-			},
-		},
-		NfInstanceId: "84343-4343-43-434-343",
-		NfType:       "UDR",
-		NfStatus:     "REGISTERED",
-	}
-	nfInstances := []models.NfProfile{
-		udrProfile,
-	}
-	searchResult := models.SearchResult{
-		ValidityPeriod:       7,
-		NfInstances:          nfInstances,
-		NrfSupportedFeatures: "",
-	}
-	emptySearchResult := models.SearchResult{}
-	nrfSubscriptionData := models.NrfSubscriptionData{
-		NfStatusNotificationUri: "https://:0/nudm-callback/v1/nf-status-notify",
-		ReqNfType:               "UDM",
-		SubscriptionId:          "",
-	}
-	emptyNrfSubscriptionData := models.NrfSubscriptionData{}
+	udrInfo := models.NewUdrInfo()
+	udrInfo.SetSupportedDataSets([]models.DataSetId{models.DATASETID_SUBSCRIPTION})
+	udrProfile := models.NewNFProfileDiscovery("84343-4343-43-434-343", models.NFTYPE_UDR, models.NFSTATUS_REGISTERED)
+	udrProfile.SetUdrInfo(*udrInfo)
+	searchResult := models.NewSearchResult(7, []models.NFProfileDiscovery{*udrProfile})
+	emptySearchResult := models.NewSearchResultWithDefaults()
+	nrfSubscriptionData := models.NewSubscriptionData("https://:0/nudm-callback/v1/nf-status-notify")
+	nrfSubscriptionData.SetReqNfType(models.NFTYPE_UDM)
+	emptyNrfSubscriptionData := models.NewSubscriptionDataWithDefaults()
 	stringReader := strings.NewReader("successful!")
 	stringReadCloser := io.NopCloser(stringReader)
 	httpResponseTemporaryDirect := http.Response{
@@ -372,11 +262,7 @@ func TestCreateSubscriptionFail(t *testing.T) {
 		ProtoMinor: 0,
 		Body:       stringReadCloser,
 	}
-	serverErrorProblem := models.ProblemDetails{
-		Status: http.StatusInternalServerError,
-		Cause:  "Server Error",
-		Detail: "",
-	}
+	serverErrorProblem := utils.ProblemDetailsWithCause("Server Error", http.StatusInternalServerError, "", "Server Error")
 	callCountSendCreateSubscription := 0
 	origStoreApiSearchNFInstances := consumer.StoreApiSearchNFInstances
 	origCreateSubscription := consumer.CreateSubscription
@@ -386,17 +272,16 @@ func TestCreateSubscriptionFail(t *testing.T) {
 	}()
 	// NRF caching is disabled
 	udmContext.UDM_Self().EnableNrfCaching = false
-	param := Nnrf_NFDiscovery.SearchNFInstancesParamOpts{
-		ServiceNames: optional.NewInterface([]models.ServiceName{models.ServiceName_NUDR_DR}),
-	}
+	param := Nnrf_NFDiscovery.ApiSearchNFInstancesRequest{}
+	param = param.ServiceNames([]models.ServiceName{models.SERVICENAME_NUDR_DR})
 	parameters := []struct {
 		httpResponse                            http.Response
 		expectedSubscriptionId                  any
 		subscriptionError                       error
 		expectedError                           error
 		subscriptionProblem                     *models.ProblemDetails
-		nrfSubscriptionData                     models.NrfSubscriptionData
-		searchResult                            models.SearchResult
+		nrfSubscriptionData                     *models.SubscriptionData
+		searchResult                            *models.SearchResult
 		testName                                string
 		result                                  string
 		expectedCallCountSendCreateSubscription int
@@ -415,10 +300,10 @@ func TestCreateSubscriptionFail(t *testing.T) {
 		},
 		{
 			httpResponseSuccess,
-			"",
 			nil,
 			nil,
-			&serverErrorProblem,
+			nil,
+			serverErrorProblem,
 			emptyNrfSubscriptionData,
 			searchResult,
 			"NF instances are found in Store Api subscription but create subscription reports problem",
@@ -427,7 +312,7 @@ func TestCreateSubscriptionFail(t *testing.T) {
 		},
 		{
 			httpResponseSuccess,
-			"",
+			nil,
 			errors.New("SendCreateSubscription request failed"),
 			errors.New("SendCreateSubscription request failed"),
 			nil,
@@ -452,23 +337,33 @@ func TestCreateSubscriptionFail(t *testing.T) {
 	}
 	for i := range parameters {
 		t.Run(fmt.Sprintf("CreateSubscription testname %v result %v", parameters[i].testName, parameters[i].result), func(t *testing.T) {
-			consumer.StoreApiSearchNFInstances = func(*Nnrf_NFDiscovery.NFInstancesStoreApiService, context.Context, models.NfType, models.NfType, *Nnrf_NFDiscovery.SearchNFInstancesParamOpts) (models.SearchResult, *http.Response, error) {
+			consumer.StoreApiSearchNFInstances = func(*Nnrf_NFDiscovery.NFInstancesStoreAPIService, Nnrf_NFDiscovery.ApiSearchNFInstancesRequest) (*models.SearchResult, *http.Response, error) {
 				t.Logf("test SearchNFInstances called")
 				return parameters[i].searchResult, &parameters[i].httpResponse, nil
 			}
 
-			consumer.CreateSubscription = func(nrfUri string, nrfSubscriptionData models.NrfSubscriptionData) (nrfSubData models.NrfSubscriptionData, problemDetails *models.ProblemDetails, err error) {
+			consumer.CreateSubscription = func(nrfUri string, nrfSubscriptionData models.SubscriptionData) (nrfSubData *models.SubscriptionData, problemDetails *models.ProblemDetails, err error) {
 				t.Logf("test SendCreateSubsription called")
 				callCountSendCreateSubscription++
 				return parameters[i].nrfSubscriptionData, parameters[i].subscriptionProblem, parameters[i].subscriptionError
 			}
-			_, err := consumer.SendNfDiscoveryToNrf("testNRFUri", "UDR", "UDM", &param)
-			val, _ := udmContext.UDM_Self().NfStatusSubscriptions.Load(udrProfile.NfInstanceId)
-			assert.Equal(t, val, parameters[i].expectedSubscriptionId, "Correct Subscription ID is not stored in the UDM context.")
-			assert.Equal(t, parameters[i].expectedError, err, "SendNfDiscoveryToNrf is failed.")
-			assert.Equal(t, parameters[i].expectedCallCountSendCreateSubscription, callCountSendCreateSubscription, "Subscription is not created for NF instance.")
+			_, err := consumer.SendNfDiscoveryToNrf(context.Background(), "testNRFUri", "UDR", "UDM", param)
+			val, _ := udmContext.UDM_Self().NfStatusSubscriptions.Load(udrProfile.GetNfInstanceId())
+			if val != parameters[i].expectedSubscriptionId {
+				t.Errorf("Subscription ID mismatch. got = %v, want = %v (Correct Subscription ID is not stored in the UDM context)",
+					val, parameters[i].expectedSubscriptionId)
+			}
+			if (err != nil || parameters[i].expectedError != nil) &&
+				(err == nil || parameters[i].expectedError == nil || err.Error() != parameters[i].expectedError.Error()) {
+				t.Errorf("SendNfDiscoveryToNrf error mismatch. got = %v, want = %v (SendNfDiscoveryToNrf is failed)",
+					err, parameters[i].expectedError)
+			}
+			if callCountSendCreateSubscription != parameters[i].expectedCallCountSendCreateSubscription {
+				t.Errorf("Subscription creation count mismatch. got = %d, want = %d (Subscription is not created for NF instance)",
+					callCountSendCreateSubscription, parameters[i].expectedCallCountSendCreateSubscription)
+			}
 			callCountSendCreateSubscription = 0
-			udmContext.UDM_Self().NfStatusSubscriptions.Delete(udrProfile.NfInstanceId)
+			udmContext.UDM_Self().NfStatusSubscriptions.Delete(udrProfile.GetNfInstanceId())
 		})
 	}
 }
@@ -493,21 +388,11 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 		callCountNRFCacheRemoveNfProfileFromNrfCache++
 		return true
 	}
-	udrProfile := models.NfProfileNotificationData{
-		UdrInfo: &models.UdrInfo{
-			SupportedDataSets: []models.DataSetId{
-				models.DataSetId_SUBSCRIPTION,
-			},
-		},
-		NfInstanceId: nfInstanceID,
-		NfType:       "UDR",
-		NfStatus:     "DEREGISTERED",
-	}
-	badRequestProblem := models.ProblemDetails{
-		Status: http.StatusBadRequest,
-		Cause:  "MANDATORY_IE_MISSING",
-		Detail: "Missing IE [Event]/[NfInstanceUri] in NotificationData",
-	}
+	udrInfo := models.NewUdrInfo()
+	udrInfo.SetSupportedDataSets([]models.DataSetId{models.DATASETID_SUBSCRIPTION})
+	udrProfile := models.NewNotificationDataAllOfNfProfile(nfInstanceID, models.NFTYPE_UDR, models.NFSTATUS_UNDISCOVERABLE)
+	udrProfile.SetUdrInfo(*udrInfo)
+	badRequestProblem := utils.ProblemDetailsMandatoryIeMissing("Missing IE [Event]/[NfInstanceUri] in NotificationData")
 	parameters := []struct {
 		expectedProblem                                      *models.ProblemDetails
 		testName                                             string
@@ -515,7 +400,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 		nfInstanceId                                         string
 		nfInstanceIdForSubscription                          string
 		subscriptionID                                       string
-		notificationEventType                                string
+		notificationEventType                                models.NotificationEventType
 		expectedCallCountSendRemoveSubscription              int
 		expectedCallCountNRFCacheRemoveNfProfileFromNrfCache int
 		enableNrfCaching                                     bool
@@ -527,7 +412,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			1,
 			1,
 			true,
@@ -539,7 +424,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			"",
 			"",
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			0,
 			1,
 			true,
@@ -551,7 +436,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			1,
 			0,
 			false,
@@ -563,7 +448,7 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_REGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_REGISTERED,
 			0,
 			0,
 			true,
@@ -575,25 +460,25 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 			nfInstanceID,
 			nfInstanceID,
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			1,
 			1,
 			true,
 		},
 		{
-			&badRequestProblem,
+			badRequestProblem,
 			"Notification event type DEREGISTERED NRF caching is enabled NfInstanceUri in notificationData is empty",
 			"Return StatusBadRequest with cause MANDATORY_IE_MISSING",
 			"",
 			"",
 			subscriptionID,
-			"NF_DEREGISTERED",
+			models.NOTIFICATIONEVENTTYPE_NF_DEREGISTERED,
 			0,
 			0,
 			true,
 		},
 		{
-			&badRequestProblem,
+			badRequestProblem,
 			"Notification event type empty NRF caching is enabled",
 			"Return StatusBadRequest with cause MANDATORY_IE_MISSING",
 			nfInstanceID,
@@ -609,18 +494,23 @@ func TestNfSubscriptionStatusNotify(t *testing.T) {
 		t.Run(fmt.Sprintf("NfSubscriptionStatusNotify testname %v result %v", parameters[i].testName, parameters[i].result), func(t *testing.T) {
 			udmContext.UDM_Self().EnableNrfCaching = parameters[i].enableNrfCaching
 			udmContext.UDM_Self().NfStatusSubscriptions.Store(parameters[i].nfInstanceIdForSubscription, parameters[i].subscriptionID)
-			notificationData := models.NotificationData{
-				Event:          models.NotificationEventType(parameters[i].notificationEventType),
-				NfInstanceUri:  parameters[i].nfInstanceId,
-				NfProfile:      &udrProfile,
-				ProfileChanges: []models.ChangeItem{},
-			}
+			notificationData := models.NotificationData{}
+			notificationData.SetEvent(parameters[i].notificationEventType)
+			notificationData.SetNfInstanceUri(parameters[i].nfInstanceId)
+			notificationData.SetNfProfile(*udrProfile)
 			err := producer.NfSubscriptionStatusNotifyProcedure(notificationData)
-			assert.Equal(t, parameters[i].expectedProblem, err, "NfSubscriptionStatusNotifyProcedure is failed.")
-			// Subscription is removed.
-			assert.Equal(t, parameters[i].expectedCallCountSendRemoveSubscription, callCountSendRemoveSubscription, "Subscription is not removed.")
-			// NF Profile is removed from NRF cache.
-			assert.Equal(t, parameters[i].expectedCallCountNRFCacheRemoveNfProfileFromNrfCache, callCountNRFCacheRemoveNfProfileFromNrfCache, "NF Profile is not removed from NRF cache.")
+			if !reflect.DeepEqual(err, parameters[i].expectedProblem) {
+				t.Errorf("NfSubscriptionStatusNotifyProcedure error mismatch. got = %v, want = %v (NfSubscriptionStatusNotifyProcedure is failed)",
+					err, parameters[i].expectedProblem)
+			}
+			if callCountSendRemoveSubscription != parameters[i].expectedCallCountSendRemoveSubscription {
+				t.Errorf("Subscription removal count mismatch. got = %d, want = %d (Subscription is not removed)",
+					callCountSendRemoveSubscription, parameters[i].expectedCallCountSendRemoveSubscription)
+			}
+			if callCountNRFCacheRemoveNfProfileFromNrfCache != parameters[i].expectedCallCountNRFCacheRemoveNfProfileFromNrfCache {
+				t.Errorf("NF Profile cache removal count mismatch. got = %d, want = %d (NF Profile is not removed from NRF cache)",
+					callCountNRFCacheRemoveNfProfileFromNrfCache, parameters[i].expectedCallCountNRFCacheRemoveNfProfileFromNrfCache)
+			}
 			callCountSendRemoveSubscription = 0
 			callCountNRFCacheRemoveNfProfileFromNrfCache = 0
 			udmContext.UDM_Self().NfStatusSubscriptions.Delete(parameters[i].nfInstanceIdForSubscription)

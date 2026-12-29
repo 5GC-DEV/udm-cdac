@@ -9,43 +9,49 @@ import (
 	"context"
 	"net/http"
 
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/omec-project/udm/logger"
-	"github.com/omec-project/udm/util"
 )
 
 func HandleUpdateRequest(request *httpwrapper.Request) *httpwrapper.Response {
 	logger.PpLog.Infoln("handle UpdateRequest")
-	updateRequest := request.Body.(models.PpData)
+	updateRequest := request.Body.([]models.PatchItem)
 	gpsi := request.Params["gpsi"]
 	problemDetails := UpdateProcedure(updateRequest, gpsi)
 	if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
 		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 	}
 }
 
-func UpdateProcedure(updateRequest models.PpData, gpsi string) (problemDetails *models.ProblemDetails) {
+func UpdateProcedure(updateRequest []models.PatchItem, gpsi string) (problemDetails *models.ProblemDetails) {
 	clientAPI, err := createUDMClientToUDR(gpsi)
 	if err != nil {
-		return util.ProblemDetailsSystemFailure(err.Error())
+		return utils.ProblemDetailsSystemFailure(err.Error())
 	}
-	res, err := clientAPI.ProvisionedParameterDataDocumentApi.ModifyPpData(context.Background(), gpsi, nil)
+	apiModifyPpDataRequest := clientAPI.ProvisionedParameterDataDocumentAPI.ModifyPpData(context.Background(), gpsi)
+	apiModifyPpDataRequest = apiModifyPpDataRequest.PatchItem(updateRequest)
+	_, res, err := clientAPI.ProvisionedParameterDataDocumentAPI.ModifyPpDataExecute(apiModifyPpDataRequest)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Status: int32(res.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
+		problemDetails = utils.ProblemDetailsFromOpenAPIError(res, err)
+		if res != nil {
+			defer func() {
+				if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
+					logger.PpLog.Errorf("ModifyPpData response body cannot close: %+v", rspCloseErr)
+				}
+			}()
 		}
 		return problemDetails
 	}
-	defer func() {
-		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
-			logger.PpLog.Errorf("ModifyPpData response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	if res != nil {
+		defer func() {
+			if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
+				logger.PpLog.Errorf("ModifyPpData response body cannot close: %+v", rspCloseErr)
+			}
+		}()
+	}
 	return nil
 }

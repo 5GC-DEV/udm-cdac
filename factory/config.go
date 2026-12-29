@@ -1,17 +1,12 @@
+// Copyright (C) 2026 Intel Corporation
+// SPDX-FileCopyrightText: 2024 Canonical Ltd.
 // SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
 // Copyright 2019 free5GC.org
-// SPDX-FileCopyrightText: 2024 Canonical Ltd.
 // SPDX-License-Identifier: Apache-2.0
-//
-
-/*
- * UDM Configuration Factory
- */
 
 package factory
 
 import (
-	"github.com/5GC-DEV/openapi-cdac/models"
 	"github.com/5GC-DEV/util-cdac/logger"
 )
 
@@ -38,16 +33,14 @@ const (
 )
 
 type Configuration struct {
-	UdmName                  string            `yaml:"udmName,omitempty"`
-	Sbi                      *Sbi              `yaml:"sbi,omitempty"`
-	ServiceList              []string          `yaml:"serviceList,omitempty"`
-	NrfUri                   string            `yaml:"nrfUri,omitempty"`
-	WebuiUri                 string            `yaml:"webuiUri"`
-	Keys                     *Keys             `yaml:"keys,omitempty"`
-	PlmnSupportList          []models.PlmnId   `yaml:"plmnSupportList,omitempty"`
-	PlmnList                 []PlmnSupportItem `yaml:"plmnList,omitempty"`
-	EnableNrfCaching         bool              `yaml:"enableNrfCaching"`
-	NrfCacheEvictionInterval int               `yaml:"nrfCacheEvictionInterval,omitempty"`
+	UdmName                  string   `yaml:"udmName,omitempty"`
+	Sbi                      *Sbi     `yaml:"sbi,omitempty"`
+	ServiceList              []string `yaml:"serviceList,omitempty"`
+	NrfUri                   string   `yaml:"nrfUri,omitempty"`
+	WebuiUri                 string   `yaml:"webuiUri"`
+	Keys                     *Keys    `yaml:"keys,omitempty"`
+	EnableNrfCaching         bool     `yaml:"enableNrfCaching"`
+	NrfCacheEvictionInterval int      `yaml:"nrfCacheEvictionInterval,omitempty"`
 }
 
 type Sbi struct {
@@ -57,6 +50,15 @@ type Sbi struct {
 	// IPv6Addr string `yaml:"ipv6Addr,omitempty"`
 	BindingIPv4 string `yaml:"bindingIPv4,omitempty"` // IP used to run the server in the node.
 	Port        int    `yaml:"port,omitempty"`
+}
+
+// GetSbiTlsPaths returns the certificate and private key files of the SBI. They are empty when the SBI has no
+// tls block, which is how an HTTP configuration looks: nothing reads them then.
+func (c *Config) GetSbiTlsPaths() (pem, key string) {
+	if c.Configuration != nil && c.Configuration.Sbi != nil && c.Configuration.Sbi.Tls != nil {
+		return c.Configuration.Sbi.Tls.Pem, c.Configuration.Sbi.Tls.Key
+	}
+	return "", ""
 }
 
 type Tls struct {
@@ -70,10 +72,6 @@ type Keys struct {
 	UdmProfileAHNPublicKey  string `yaml:"udmProfileAHNPublicKey,omitempty"`
 	UdmProfileBHNPrivateKey string `yaml:"udmProfileBHNPrivateKey,omitempty"`
 	UdmProfileBHNPublicKey  string `yaml:"udmProfileBHNPublicKey,omitempty"`
-}
-
-type PlmnSupportItem struct {
-	PlmnId models.PlmnId `yaml:"plmnId"`
 }
 
 func (c *Config) GetVersion() string {

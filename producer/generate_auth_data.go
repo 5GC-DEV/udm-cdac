@@ -1,3 +1,4 @@
+// SPDX-FileCopyrightText: 2025 Intel Corporation
 // Copyright 2019 free5GC.org
 //
 // SPDX-License-Identifier: Apache-2.0
@@ -7,28 +8,26 @@ package producer
 
 import (
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json" // For decoding the UDR response body.
+	"encoding/json"
 	"fmt"
-	"io" // For reading the response body as a fallback.
+	"io"
 	"math/big"
 	"net/http"
-	"reflect"
 	"strings"
 
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/Nudr_DataRepository"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	"github.com/5GC-DEV/util-cdac/milenage"
 	"github.com/5GC-DEV/util-cdac/ueauth"
-	"github.com/5GC-DEV/util-cdac/util_3gpp/suci"
-	"github.com/antihax/optional"
 	udm_context "github.com/omec-project/udm/context"
 	"github.com/omec-project/udm/logger"
 	stats "github.com/omec-project/udm/metrics"
-	"github.com/omec-project/udm/util"
+	"github.com/omec-project/udm/suci"
 )
 
 const (
@@ -37,18 +36,17 @@ const (
 	keyStrLen int   = 32
 	opStrLen  int   = 32
 	opcStrLen int   = 32
+	autsLen   int   = 14 // SQNms^AK (6 octets) || MAC-S (8 octets), TS 33.102
+	randLen   int   = 16
 )
 
-type milenageResult struct {
-	macA, res, ck, ik, ak []byte
-}
-
-const (
-	authenticationRejected = "AUTHENTICATION_REJECTED"
-	userNotFoundError      = "USER_NOT_FOUND"
-)
-
+// aucSQN recovers SQNms and computes MAC-S from AUTS. It returns nil, nil if AUTS or RAND have an invalid
+// length or if a Milenage function fails.
 func aucSQN(opc, k, auts, rand []byte) ([]byte, []byte) {
+	if len(auts) != autsLen || len(rand) != randLen {
+		logger.UeauLog.Errorf("invalid resynchronization info length: AUTS=%d RAND=%d", len(auts), len(rand))
+		return nil, nil
+	}
 	AK, SQNms := make([]byte, 6), make([]byte, 6)
 	macS := make([]byte, 8)
 	ConcSQNms := auts[:6]
@@ -62,6 +60,7 @@ func aucSQN(opc, k, auts, rand []byte) ([]byte, []byte) {
 	err = milenage.F2345(opc, k, rand, nil, nil, nil, nil, AK)
 	if err != nil {
 		logger.UeauLog.Errorln("milenage F2345 err ", err)
+		return nil, nil
 	}
 
 	for i := 0; i < 6; i++ {
@@ -71,6 +70,7 @@ func aucSQN(opc, k, auts, rand []byte) ([]byte, []byte) {
 	err = milenage.F1(opc, k, rand, SQNms, AMF, nil, macS)
 	if err != nil {
 		logger.UeauLog.Errorln("milenage F1 err", err)
+		return nil, nil
 	}
 
 	logger.UeauLog.Debugln("SQNms", SQNms)
@@ -78,14 +78,12 @@ func aucSQN(opc, k, auts, rand []byte) ([]byte, []byte) {
 	return SQNms, macS
 }
 
-// Replaced Sprintln with Sprint for format the hexadecimal string properly
 func strictHex(s string, n int) string {
 	l := len(s)
 	if l < n {
 		return fmt.Sprint(strings.Repeat("0", n-l) + s)
-	} else {
-		return s[l-n : l]
 	}
+	return s[l-n : l]
 }
 
 func HandleGenerateAuthDataRequest(request *httpwrapper.Request) *httpwrapper.Response {
@@ -99,12 +97,9 @@ func HandleGenerateAuthDataRequest(request *httpwrapper.Request) *httpwrapper.Re
 		return httpwrapper.NewResponse(http.StatusOK, nil, response)
 	} else if problemDetails != nil {
 		stats.IncrementUdmUeAuthenticationStats("create", "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
+	problemDetails = utils.ProblemDetailsUnspecified()
 	stats.IncrementUdmUeAuthenticationStats("create", "FAILURE")
 	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
 }
@@ -115,28 +110,21 @@ func HandleConfirmAuthDataRequest(request *httpwrapper.Request) *httpwrapper.Res
 	authEvent := request.Body.(models.AuthEvent)
 	supi := request.Params["supi"]
 
-	// The procedure now returns all necessary components for the HTTP response.
 	header, response, problemDetails := ConfirmAuthDataProcedure(authEvent, supi)
-	// Handles the new return values from the procedure.
 	if response != nil {
 		stats.IncrementUdmUeAuthenticationStats("create", "SUCCESS")
-		// Return a 201 Created with the header and body from the procedure.
 		return httpwrapper.NewResponse(http.StatusCreated, header, response)
 	} else if problemDetails != nil {
 		stats.IncrementUdmUeAuthenticationStats("create", "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 
-	// Fallback error in case the procedure returns unexpectedly.
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusInternalServerError,
-		Cause:  "UNSPECIFIED",
-	}
+	problemDetails = utils.ProblemDetailsUnspecified()
 	stats.IncrementUdmUeAuthenticationStats("create", "FAILURE")
 	return httpwrapper.NewResponse(http.StatusInternalServerError, nil, problemDetails)
 }
 
-// extractAuthEventBody handles the complexity of retrieving the body from either the error object or the response stream.
+// extractAuthEventBody retrieves the response body from either the OpenAPI error object or the HTTP response stream.
 func extractAuthEventBody(resp *http.Response, err error) ([]byte, error) {
 	if err != nil {
 		if openApiErr, ok := err.(openapi.GenericOpenAPIError); ok && len(openApiErr.Body()) > 0 {
@@ -149,352 +137,407 @@ func extractAuthEventBody(resp *http.Response, err error) ([]byte, error) {
 	return nil, fmt.Errorf("no response body available")
 }
 
-// buildAuthDataProblemDetails centralizes the error mapping logic.
-func buildAuthDataProblemDetails(resp *http.Response, err error) *models.ProblemDetails {
-	pd := &models.ProblemDetails{
-		Status: http.StatusInternalServerError,
-		Cause:  "UDR_ERROR",
-		Detail: "Received an unexpected status code or error from UDR.",
+// extractAuthEventID extracts authEventId from the JSON response body or falls back to the Location header path suffix.
+func extractAuthEventID(responseBody []byte, resp *http.Response) string {
+	var bodyMap struct {
+		AuthEventID string `json:"authEventId"`
+	}
+	if len(responseBody) > 0 && json.Unmarshal(responseBody, &bodyMap) == nil && bodyMap.AuthEventID != "" {
+		return bodyMap.AuthEventID
 	}
 	if resp != nil {
-		pd.Status = int32(resp.StatusCode)
-	}
-	if err != nil {
-		if openApiErr, ok := err.(openapi.GenericOpenAPIError); ok {
-			if prob, ok := openApiErr.Model().(models.ProblemDetails); ok {
-				pd.Cause = prob.Cause
+		if loc := resp.Header.Get("Location"); loc != "" {
+			if idx := strings.LastIndex(loc, "/"); idx >= 0 && idx+1 < len(loc) {
+				return loc[idx+1:]
 			}
 		}
-		pd.Detail = err.Error()
 	}
-	return pd
+	return ""
 }
 
 func ConfirmAuthDataProcedure(authEvent models.AuthEvent, supi string) (header http.Header, response *models.AuthEvent, problemDetails *models.ProblemDetails) {
-	createAuthParam := Nudr_DataRepository.CreateAuthenticationStatusParamOpts{
-		AuthEvent: optional.NewInterface(authEvent),
-	}
-
 	client, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	resp, err := client.AuthenticationStatusDocumentApi.CreateAuthenticationStatus(context.Background(), supi, &createAuthParam)
+	apiCreateAuthenticationStatusRequest := client.AuthenticationStatusDocumentAPI.CreateAuthenticationStatus(
+		context.Background(), supi)
+	apiCreateAuthenticationStatusRequest = apiCreateAuthenticationStatusRequest.AuthEvent(authEvent)
+	resp, err := client.AuthenticationStatusDocumentAPI.CreateAuthenticationStatusExecute(apiCreateAuthenticationStatusRequest)
 	if resp != nil {
-		defer func() {
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				logger.UeauLog.Errorf("CreateAuthenticationStatus response body cannot close: %+v", closeErr)
-			}
-		}()
+		defer closeResponseBody(logger.UeauLog, resp, "CreateAuthenticationStatus")
 	}
 
-	// Exit early if the response is not 201 Created
 	if resp == nil || resp.StatusCode != http.StatusCreated {
-		return nil, nil, buildAuthDataProblemDetails(resp, err)
+		logger.UeauLog.Errorln("[ConfirmAuth]", err)
+		return nil, nil, utils.ProblemDetailsFromOpenAPIError(resp, err)
 	}
 
-	// Extract and Decode Body
 	responseBody, readErr := extractAuthEventBody(resp, err)
 	if readErr != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure("UDR Response Body Read Failure")
+		return nil, nil, utils.ProblemDetailsSystemFailure("UDR Response Body Read Failure")
 	}
 
 	var createdEvent models.AuthEvent
-	if decodeErr := json.Unmarshal(responseBody, &createdEvent); decodeErr != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure("UDR Response Decode Failure")
+	if len(responseBody) > 0 {
+		if decodeErr := json.Unmarshal(responseBody, &createdEvent); decodeErr != nil {
+			return nil, nil, utils.ProblemDetailsSystemFailure("UDR Response Decode Failure")
+		}
+	} else {
+		createdEvent = authEvent
 	}
 
-	// Update Context
+	authEventID := extractAuthEventID(responseBody, resp)
+
 	ue, ok := udm_context.UDM_Self().UdmUeFindBySupi(supi)
 	if !ok {
 		ue = udm_context.UDM_Self().NewUdmUe(supi)
 	}
 	ue.LastAuthenticationEvent = &createdEvent
+	ue.LastAuthEventId = authEventID
 
-	// Success Response
-	locationURI := udm_context.UDM_Self().GetLocationURI3(udm_context.LocationUriAuthEvents, supi, createdEvent.AuthEventId)
+	locationURI := udm_context.UDM_Self().GetLocationURI3(udm_context.LocationUriAuthEvents, supi, authEventID)
 	header = make(http.Header)
 	header.Set("Location", locationURI)
 	return header, &createdEvent, nil
 }
 
-func GenerateAuthDataProcedure(authInfoRequest models.AuthenticationInfoRequest, supiOrSuci string) (*models.AuthenticationInfoResult, *models.ProblemDetails) {
-	logger.UeauLog.Debugln("in GenerateAuthDataProcedure")
+// parseAuthKeys parses K, OP, and OPc from authSubs. It returns hasOPC=true only when EncOpcKey decodes to
+// a valid 16-byte key, and hasOP=true only when EncTopcKey is needed (no valid OPc) and decodes cleanly.
+// Invalid OPc values are preserved in invalidOPCDetail rather than aborting so a valid OP fallback can still
+// succeed; only missing/invalid K, an invalid OP fallback, or having neither OP nor OPc returns problemDetails.
+func parseAuthKeys(authSubs *models.AuthenticationSubscription) (k, op, opc []byte, hasK, hasOP, hasOPC bool, problemDetails *models.ProblemDetails) {
+	k, op, opc = make([]byte, 16), make([]byte, 16), make([]byte, 16)
 
-	// 1. Resolve Identity and Fetch Subscription Data
-	supi, authSubs, client, prob := fetchAuthSubscription(supiOrSuci)
-	if prob != nil {
-		return nil, prob
+	if authSubs.EncPermanentKey == nil {
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, "", utils.CauseAuthenticationRejected)
+		logger.UeauLog.Errorln("Nil PermanentKey")
+		return k, op, opc, hasK, hasOP, hasOPC, problemDetails
+	}
+	kStr := authSubs.GetEncPermanentKey()
+	if len(kStr) != keyStrLen {
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, "", utils.CauseAuthenticationRejected)
+		logger.UeauLog.Errorln("kStr length is", len(kStr))
+		return k, op, opc, hasK, hasOP, hasOPC, problemDetails
+	}
+	var err error
+	decodedK, err := hex.DecodeString(kStr)
+	if err != nil || len(decodedK) != len(k) {
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, "Invalid permanent key encoding", utils.CauseAuthenticationRejected)
+		logger.UeauLog.Errorln("permanent key decode error", err)
+		return k, op, opc, hasK, hasOP, hasOPC, problemDetails
+	}
+	copy(k, decodedK)
+	hasK = true
+	var invalidOPCDetail string
+
+	if authSubs.EncOpcKey != nil && authSubs.GetEncOpcKey() != "" {
+		opcStr := authSubs.GetEncOpcKey()
+		if len(opcStr) == opcStrLen {
+			decodedOPC, decodeErr := hex.DecodeString(opcStr)
+			if decodeErr != nil || len(decodedOPC) != len(opc) {
+				invalidOPCDetail = "Invalid OPc encoding"
+				logger.UeauLog.Errorln("opc decode error", decodeErr)
+			} else {
+				copy(opc, decodedOPC)
+				hasOPC = true
+			}
+		} else {
+			invalidOPCDetail = "Invalid OPc length"
+			logger.UeauLog.Errorln("opcStr length is", len(opcStr))
+		}
+	} else {
+		logger.UeauLog.Infoln("Nil Opc")
 	}
 
-	// 2. Extract and Derive Credentials (K, OP, OPC)
-	k, opc, prob := deriveAuthenticationKeys(authSubs)
-	if prob != nil {
-		return nil, prob
+	if !hasOPC {
+		if authSubs.EncTopcKey != nil && authSubs.GetEncTopcKey() != "" {
+			opStr := authSubs.GetEncTopcKey()
+			if len(opStr) == opStrLen {
+				decodedOP, decodeErr := hex.DecodeString(opStr)
+				if decodeErr != nil || len(decodedOP) != len(op) {
+					problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, "Invalid OP encoding", utils.CauseAuthenticationRejected)
+					logger.UeauLog.Errorln("op decode error", decodeErr)
+					return k, op, opc, hasK, hasOP, hasOPC, problemDetails
+				}
+				copy(op, decodedOP)
+				hasOP = true
+			} else {
+				problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, "Invalid OP encoding", utils.CauseAuthenticationRejected)
+				logger.UeauLog.Errorln("opStr length is", len(opStr))
+				return k, op, opc, hasK, hasOP, hasOPC, problemDetails
+			}
+		} else {
+			logger.UeauLog.Infoln("Nil Op")
+		}
 	}
 
-	// 3. Manage SQN and RAND (Handle Resync and Increment)
-	sqnBytes, randBytes, prob := handleSqnAndResync(client, supi, authSubs, authInfoRequest, k, opc)
-	if prob != nil {
-		return nil, prob
+	if !hasOPC && !hasOP {
+		detail := "Both OP and OPc are missing"
+		if invalidOPCDetail != "" {
+			detail = invalidOPCDetail
+		}
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, detail, utils.CauseAuthenticationRejected)
 	}
-
-	// 4. Run Milenage Algorithm
-	mOut, err := runMilenage(k, opc, randBytes, sqnBytes)
-	if err != nil {
-		logger.UeauLog.Errorln("Milenage error:", err)
-		return nil, util.ProblemDetailsSystemFailure("Milenage algorithm execution failed")
-	}
-
-	// 5. Derive Authentication Vector (5G AKA or EAP-AKA')
-	response, prob := buildAuthResponse(authInfoRequest, authSubs, mOut, supi, randBytes, sqnBytes)
-	if prob != nil {
-		return nil, prob
-	}
-
-	return response, nil
+	return k, op, opc, hasK, hasOP, hasOPC, problemDetails
 }
 
-// fetchAuthSubscription handles SUCI-to-SUPI conversion and initial UDR data retrieval.
-func fetchAuthSubscription(supiOrSuci string) (string, *models.AuthenticationSubscription, *Nudr_DataRepository.APIClient, *models.ProblemDetails) {
+func GenerateAuthDataProcedure(authInfoRequest models.AuthenticationInfoRequest, supiOrSuci string) (
+	response *models.AuthenticationInfoResult, problemDetails *models.ProblemDetails,
+) {
+	logger.UeauLog.Debugln("in GenerateAuthDataProcedure")
+
+	response = models.NewAuthenticationInfoResultWithDefaults()
 	supi, err := suci.ToSupi(supiOrSuci, udm_context.UDM_Self().SuciProfiles)
 	if err != nil {
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, err.Error(), utils.CauseAuthenticationRejected)
 		logger.UeauLog.Errorln("suciToSupi error:", err.Error())
-		return "", nil, nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: authenticationRejected, Detail: err.Error()}
+		return nil, problemDetails
 	}
+
+	logger.UeauLog.Debugf("supi conversion => %s", supi)
 
 	client, err := createUDMClientToUDR(supi)
 	if err != nil {
-		return "", nil, nil, util.ProblemDetailsSystemFailure(err.Error())
-	} else {
-		logger.UeauLog.Info("created UDMClientToUDR for supi: %s", supi)
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
-
-	authSubs, res, err := client.AuthenticationDataDocumentApi.QueryAuthSubsData(context.Background(), supi, nil)
+	logger.UeauLog.Infof("created UDMClientToUDR for supi: %s", supi)
+	apiQueryAuthSubsDataRequest := client.AuthenticationDataDocumentAPI.QueryAuthSubsData(context.Background(), supi)
+	authSubs, res, err := client.AuthenticationDataDocumentAPI.QueryAuthSubsDataExecute(apiQueryAuthSubsDataRequest)
 	if err != nil {
-		return "", nil, nil, mapUdrErrorToProblemDetails(res, err)
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, err.Error(), utils.CauseAuthenticationRejected)
+		if res != nil {
+			logger.UeauLog.Errorf("return from UDR QueryAuthSubsData error: status=%s err=%v", res.Status, err)
+		} else {
+			logger.UeauLog.Errorf("return from UDR QueryAuthSubsData error: err=%v", err)
+		}
+		return nil, problemDetails
 	}
-	defer res.Body.Close()
+	defer func() {
+		if rspCloseErr := res.Body.Close(); rspCloseErr != nil {
+			logger.SdmLog.Errorf("QueryAuthSubsData response body cannot close: %+v", rspCloseErr)
+		}
+	}()
 
-	return supi, &authSubs, client, nil
-}
-
-// deriveAuthenticationKeys extracts K and identifies/generates OPC.
-func deriveAuthenticationKeys(authSubs *models.AuthenticationSubscription) ([]byte, []byte, *models.ProblemDetails) {
-	if authSubs.PermanentKey == nil || len(authSubs.PermanentKey.PermanentKeyValue) != keyStrLen {
-		return nil, nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: authenticationRejected}
+	var (
+		k, op, opc          []byte
+		hasK, hasOP, hasOPC bool
+	)
+	k, op, opc, hasK, hasOP, hasOPC, problemDetails = parseAuthKeys(authSubs)
+	if problemDetails != nil {
+		return nil, problemDetails
 	}
 
-	k, err := hex.DecodeString(authSubs.PermanentKey.PermanentKeyValue)
+	if !hasOPC {
+		if hasK && hasOP {
+			opc, err = milenage.GenerateOPC(k, op)
+			if err != nil {
+				logger.UeauLog.Errorln("milenage GenerateOPC err", err)
+				return nil, utils.ProblemDetailsSystemFailure("unable to derive OPc")
+			}
+		} else {
+			problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, "", utils.CauseAuthenticationRejected)
+			logger.UeauLog.Errorln("unable to derive OPC")
+			return nil, problemDetails
+		}
+	}
+
+	sqnStr := strictHex(authSubs.SequenceNumber.GetSqn(), 12)
+	logger.UeauLog.Debugln("sqnStr", sqnStr)
+	sqn, err := hex.DecodeString(sqnStr)
 	if err != nil {
-		return nil, nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: authenticationRejected, Detail: "K decode fail"}
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, err.Error(), utils.CauseAuthenticationRejected)
+		logger.UeauLog.Errorln("err", err)
+		return nil, problemDetails
 	}
 
-	var op, opc []byte
-	if authSubs.Opc != nil && len(authSubs.Opc.OpcValue) == opcStrLen {
-		opc, err = hex.DecodeString(authSubs.Opc.OpcValue)
-		if err == nil {
-			return k, opc, nil
-		}
-	}
+	logger.UeauLog.Debugln("sqn", sqn)
 
-	if authSubs.Milenage != nil && authSubs.Milenage.Op != nil && len(authSubs.Milenage.Op.OpValue) == opStrLen {
-		op, err = hex.DecodeString(authSubs.Milenage.Op.OpValue)
-		if err != nil {
-			return nil, nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: authenticationRejected, Detail: "OP decode fail"}
-		}
-		opc, err = milenage.GenerateOPC(k, op)
-		if err != nil {
-			return nil, nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: authenticationRejected, Detail: "OPC derive fail"}
-		}
-		return k, opc, nil
-	}
-
-	return nil, nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: authenticationRejected}
-}
-
-func handleSqnAndResync(client *Nudr_DataRepository.APIClient, supi string, subs *models.AuthenticationSubscription, req models.AuthenticationInfoRequest, k, opc []byte) ([]byte, []byte, *models.ProblemDetails) {
-	// Get the base SQN from UDR
-	sqnStr := strictHex(subs.SequenceNumber, 12)
-
-	randBytes := make([]byte, 16)
-	if _, err := rand.Read(randBytes); err != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure("Random generator failed")
-	}
-
-	// Handle Resync (updates sqnStr and randBytes if necessary)
-	if req.ResynchronizationInfo != nil {
-		var prob *models.ProblemDetails
-		sqnStr, randBytes, prob = performResync(supi, req.ResynchronizationInfo, k, opc)
-		if prob != nil {
-			return nil, nil, prob
-		}
-	}
-
-	// Use the current sqnStr for the crypto calculation (sqnBytes)
-	// but save the INCREMENTED value to the UDR.
-	sqnBytes, err := hex.DecodeString(sqnStr)
+	RAND := make([]byte, 16)
+	_, err = rand.Read(RAND)
 	if err != nil {
-		logger.UeauLog.Errorln("SQN hex decode failed:", err)
-		return nil, nil, util.ProblemDetailsSystemFailure("Internal error: SQN decode failed")
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, err.Error(), utils.CauseAuthenticationRejected)
+		logger.UeauLog.Errorln("err", err)
+		return nil, problemDetails
 	}
 
-	// Update UDR with the NEXT sequence number
-	if prob := updateSqnInUdr(client, supi, sqnStr); prob != nil {
-		return nil, nil, prob
+	AMF, err := hex.DecodeString("8000")
+	if err != nil {
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, err.Error(), utils.CauseAuthenticationRejected)
+		logger.UeauLog.Errorln("err", err)
+		return nil, problemDetails
 	}
 
-	return sqnBytes, randBytes, nil
-}
+	// re-synchronization
+	if authInfoRequest.ResynchronizationInfo != nil {
+		Auts, deCodeErr := hex.DecodeString(authInfoRequest.ResynchronizationInfo.Auts)
+		if deCodeErr != nil {
+			problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, deCodeErr.Error(), utils.CauseAuthenticationRejected)
+			logger.UeauLog.Errorln("err", deCodeErr)
+			return nil, problemDetails
+		}
 
-func performResync(supi string, resync *models.ResynchronizationInfo, k, opc []byte) (string, []byte, *models.ProblemDetails) {
-	auts, err1 := hex.DecodeString(resync.Auts)
-	oldRand, err2 := hex.DecodeString(resync.Rand)
-	if err1 != nil || err2 != nil {
-		return "", nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: authenticationRejected}
+		randHex, deCodeErr := hex.DecodeString(authInfoRequest.ResynchronizationInfo.Rand)
+		if deCodeErr != nil {
+			problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, deCodeErr.Error(), utils.CauseAuthenticationRejected)
+			logger.UeauLog.Errorln("err", deCodeErr)
+			return nil, problemDetails
+		}
+
+		SQNms, macS := aucSQN(opc, k, Auts, randHex)
+		if macS != nil && hmac.Equal(macS, Auts[6:]) {
+			_, err = rand.Read(RAND)
+			if err != nil {
+				problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, err.Error(), utils.CauseAuthenticationRejected)
+				logger.UeauLog.Errorln("err", err)
+				return nil, problemDetails
+			}
+
+			bigSQN := big.NewInt(0)
+			sqnStr = hex.EncodeToString(SQNms)
+			logger.UeauLog.Infof("SQNstr %s", sqnStr)
+			bigSQN.SetString(sqnStr, 16)
+
+			bigInc := big.NewInt(ind + 1)
+			bigP := big.NewInt(SqnMAx)
+			bigSQN = bigInc.Add(bigSQN, bigInc)
+			bigSQN = bigSQN.Mod(bigSQN, bigP)
+			sqnStr = fmt.Sprintf("%x", bigSQN)
+			sqnStr = strictHex(sqnStr, 12)
+		} else {
+			logger.UeauLog.Errorln("Re-Sync MAC failed", supi)
+			logger.UeauLog.Errorln("MACS", macS)
+			if len(Auts) > 6 {
+				logger.UeauLog.Errorln("Auts[6:]", Auts[6:])
+			}
+			logger.UeauLog.Errorln("Sqn", SQNms)
+			problemDetails = utils.ProblemDetailsWithCause("Modification rejected", http.StatusForbidden, "", utils.CauseModifyNotAllowed)
+			return nil, problemDetails
+		}
 	}
 
-	// Calculate SQNms and MacS from AUTS
-	sqnMs, macS := aucSQN(opc, k, auts, oldRand)
-	if !reflect.DeepEqual(macS, auts[6:]) {
-		logger.UeauLog.Errorln("Re-Sync MAC failed", supi)
-		return "", nil, &models.ProblemDetails{Status: http.StatusForbidden, Cause: "modification is rejected"}
-	}
-
-	// If MAC matches, generate a NEW RAND for the subsequent vector
-	newRand := make([]byte, 16)
-	if _, err := rand.Read(newRand); err != nil {
-		return "", nil, util.ProblemDetailsSystemFailure("Random generator failed during resync")
-	}
-
-	bigSQN := big.NewInt(0).SetBytes(sqnMs)
-	bigInc := big.NewInt(ind + 1)
-
-	// This replicates the original math exactly
-	bigSQN = bigSQN.Add(bigSQN, bigInc)
-	bigSQN = bigSQN.Mod(bigSQN, big.NewInt(SqnMAx))
-
-	return strictHex(fmt.Sprintf("%x", bigSQN), 12), newRand, nil
-}
-
-func updateSqnInUdr(client *Nudr_DataRepository.APIClient, supi, currentSqnStr string) *models.ProblemDetails {
+	// increment sqn
 	bigSQN := big.NewInt(0)
-	bigSQN.SetString(currentSqnStr, 16)
+	sqn, err = hex.DecodeString(sqnStr)
+	if err != nil {
+		problemDetails = utils.ProblemDetailsWithCause("Authentication rejected", http.StatusForbidden, err.Error(), utils.CauseAuthenticationRejected)
+		logger.UeauLog.Errorln("err", err)
+		return nil, problemDetails
+	}
 
-	// Increment for the NEXT authentication attempt
+	bigSQN.SetString(sqnStr, 16)
+
 	bigInc := big.NewInt(1)
-	bigSQN = bigSQN.Add(bigSQN, bigInc)
-	nextSqnStr := strictHex(fmt.Sprintf("%x", bigSQN), 12)
+	bigSQN = bigInc.Add(bigSQN, bigInc)
 
-	patch := []models.PatchItem{{Op: models.PatchOperation_REPLACE, Path: "/sequenceNumber", Value: nextSqnStr}}
-	rsp, err := client.AuthenticationDataDocumentApi.ModifyAuthentication(context.Background(), supi, patch)
+	SQNheStr := fmt.Sprintf("%x", bigSQN)
+	SQNheStr = strictHex(SQNheStr, 12)
+	patchItem := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/sequenceNumber/sqn")
+	patchItem.SetValue(SQNheStr)
+	patchItemArray := []models.PatchItem{*patchItem}
+
+	var rsp *http.Response
+	apiModifyAuthenticationSubscriptionRequest := client.AuthenticationSubscriptionDocumentAPI.ModifyAuthenticationSubscription(
+		context.Background(), supi)
+	apiModifyAuthenticationSubscriptionRequest = apiModifyAuthenticationSubscriptionRequest.PatchItem(patchItemArray)
+	_, rsp, err = client.AuthenticationSubscriptionDocumentAPI.ModifyAuthenticationSubscriptionExecute(apiModifyAuthenticationSubscriptionRequest)
 	if err != nil {
-		return &models.ProblemDetails{Status: http.StatusForbidden, Cause: "modification is rejected"}
+		problemDetails = utils.ProblemDetailsWithCause("Modification rejected", http.StatusForbidden, err.Error(), utils.CauseModifyNotAllowed)
+		logger.UeauLog.Errorln("update sqn error", err)
+		return nil, problemDetails
 	}
-	defer rsp.Body.Close()
-	return nil
-}
+	defer func() {
+		if rspCloseErr := rsp.Body.Close(); rspCloseErr != nil {
+			logger.SdmLog.Errorf("ModifyAuthentication response body cannot close: %+v", rspCloseErr)
+		}
+	}()
 
-func runMilenage(k, opc, rand, sqn []byte) (milenageResult, error) {
-	// FIX: errcheck for hardcoded hex string
-	amf, err := hex.DecodeString("8000")
+	// Run milenage
+	macA, macS := make([]byte, 8), make([]byte, 8)
+	CK, IK := make([]byte, 16), make([]byte, 16)
+	RES := make([]byte, 8)
+	AK, AKstar := make([]byte, 6), make([]byte, 6)
+
+	err = milenage.F1(opc, k, RAND, sqn, AMF, macA, macS)
 	if err != nil {
-		return milenageResult{}, err
+		logger.UeauLog.Errorln("milenage F1 err ", err)
+		return nil, utils.ProblemDetailsSystemFailure("authentication vector generation failed")
 	}
 
-	res := milenageResult{
-		macA: make([]byte, 8), ck: make([]byte, 16), ik: make([]byte, 16),
-		res: make([]byte, 8), ak: make([]byte, 6),
-	}
-
-	if err := milenage.F1(opc, k, rand, sqn, amf, res.macA, make([]byte, 8)); err != nil {
-		return res, err
-	}
-	if err := milenage.F2345(opc, k, rand, res.res, res.ck, res.ik, res.ak, make([]byte, 6)); err != nil {
-		return res, err
-	}
-
-	return res, nil
-}
-
-func buildAuthResponse(req models.AuthenticationInfoRequest, subs *models.AuthenticationSubscription, m milenageResult, supi string, randBytes []byte, sqnBytes []byte) (*models.AuthenticationInfoResult, *models.ProblemDetails) {
-	// 1. Decode AMF
-	amf, err := hex.DecodeString("8000")
+	err = milenage.F2345(opc, k, RAND, RES, CK, IK, AK, AKstar)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure("Internal error: AMF decode failed")
+		logger.UeauLog.Errorln("milenage F2345 err", err)
+		return nil, utils.ProblemDetailsSystemFailure("authentication vector generation failed")
 	}
 
-	// 2. Generate SQN XOR AK
-	// CRITICAL: We use the sqnBytes passed from the Milenage step
-	sqnXorAk := make([]byte, 6)
-	for i := 0; i < 6; i++ {
-		sqnXorAk[i] = sqnBytes[i] ^ m.ak[i]
+	// Generate AUTN
+	SQNxorAK := make([]byte, 6)
+	for i := 0; i < len(sqn); i++ {
+		SQNxorAK[i] = sqn[i] ^ AK[i]
 	}
+	AUTN := append(append(SQNxorAK, AMF...), macA...)
+	logger.UeauLog.Infof("AUTN = %x", AUTN)
 
-	// 3. Construct AUTN: (SQN ^ AK) || AMF || MAC
-	autn := append(append(sqnXorAk, amf...), m.macA...)
+	var av models.AuthenticationVector
+	if authSubs.GetAuthenticationMethod() == models.AUTHMETHOD__5_G_AKA {
+		response.SetAuthType(models.AUTHTYPE__5_G_AKA)
+		av5GHeAka := models.NewAv5GHeAka(models.AVTYPE__5_G_HE_AKA, "", "", "", "")
 
-	av := &models.AuthenticationVector{
-		Rand: hex.EncodeToString(randBytes),
-		Autn: hex.EncodeToString(autn),
-	}
-	result := &models.AuthenticationInfoResult{Supi: supi, AuthenticationVector: av}
+		key := append(CK, IK...)
+		FC := ueauth.FC_FOR_RES_STAR_XRES_STAR_DERIVATION
+		P0 := []byte(authInfoRequest.ServingNetworkName)
+		P1 := RAND
+		P2 := RES
 
-	key := append(m.ck, m.ik...)
-	snName := []byte(req.ServingNetworkName)
-
-	// 4. Derive Vector based on Method
-	if subs.AuthenticationMethod == models.AuthMethod__5_G_AKA {
-		result.AuthType = models.AuthType__5_G_AKA
-
-		// Derive XRES*
-		xresStar, err := ueauth.GetKDFValue(key, ueauth.FC_FOR_RES_STAR_XRES_STAR_DERIVATION, snName, ueauth.KDFLen(snName), randBytes, ueauth.KDFLen(randBytes), m.res, ueauth.KDFLen(m.res))
+		kdfValForXresStar, err := ueauth.GetKDFValue(
+			key, FC, P0, ueauth.KDFLen(P0), P1, ueauth.KDFLen(P1), P2, ueauth.KDFLen(P2))
 		if err != nil {
-			return nil, util.ProblemDetailsSystemFailure(err.Error())
+			logger.UeauLog.Error(err)
+			return nil, utils.ProblemDetailsSystemFailure("XRES* derivation failed")
+		}
+		xresStar := kdfValForXresStar[len(kdfValForXresStar)/2:]
+
+		FC = ueauth.FC_FOR_KAUSF_DERIVATION
+		P0 = []byte(authInfoRequest.ServingNetworkName)
+		P1 = SQNxorAK
+		kdfValForKausf, err := ueauth.GetKDFValue(key, FC, P0, ueauth.KDFLen(P0), P1, ueauth.KDFLen(P1))
+		if err != nil {
+			logger.UeauLog.Error(err)
+			return nil, utils.ProblemDetailsSystemFailure("Kausf derivation failed")
 		}
 
-		// Derive Kausf (uses SQN XOR AK)
-		kausf, err := ueauth.GetKDFValue(key, ueauth.FC_FOR_KAUSF_DERIVATION, snName, ueauth.KDFLen(snName), sqnXorAk, ueauth.KDFLen(sqnXorAk))
+		av5GHeAka.SetRand(hex.EncodeToString(RAND))
+		av5GHeAka.SetXresStar(hex.EncodeToString(xresStar))
+		av5GHeAka.SetAutn(hex.EncodeToString(AUTN))
+		av5GHeAka.SetKausf(hex.EncodeToString(kdfValForKausf))
+		av = models.Av5GHeAkaAsAuthenticationVector(av5GHeAka)
+	} else { // EAP-AKA'
+		response.SetAuthType(models.AUTHTYPE_EAP_AKA_PRIME)
+
+		key := append(CK, IK...)
+		FC := ueauth.FC_FOR_CK_PRIME_IK_PRIME_DERIVATION
+		P0 := []byte(authInfoRequest.ServingNetworkName)
+		P1 := SQNxorAK
+		kdfVal, err := ueauth.GetKDFValue(key, FC, P0, ueauth.KDFLen(P0), P1, ueauth.KDFLen(P1))
 		if err != nil {
-			return nil, util.ProblemDetailsSystemFailure(err.Error())
+			logger.UeauLog.Error(err)
+			return nil, utils.ProblemDetailsSystemFailure("CK'/IK' derivation failed")
 		}
 
-		av.XresStar = hex.EncodeToString(xresStar[len(xresStar)/2:])
-		av.Kausf = hex.EncodeToString(kausf)
-	} else {
-		result.AuthType = models.AuthType_EAP_AKA_PRIME
+		ckPrime := kdfVal[:len(kdfVal)/2]
+		ikPrime := kdfVal[len(kdfVal)/2:]
 
-		// Derive CK' and IK' (uses SQN XOR AK)
-		kdf, err := ueauth.GetKDFValue(key, ueauth.FC_FOR_CK_PRIME_IK_PRIME_DERIVATION, snName, ueauth.KDFLen(snName), sqnXorAk, ueauth.KDFLen(sqnXorAk))
-		if err != nil {
-			return nil, util.ProblemDetailsSystemFailure(err.Error())
-		}
-
-		av.Xres = hex.EncodeToString(m.res)
-		av.CkPrime = hex.EncodeToString(kdf[:16])
-		av.IkPrime = hex.EncodeToString(kdf[16:])
+		avEapAkaPrime := models.NewAvEapAkaPrime(models.AVTYPE_EAP_AKA_PRIME, hex.EncodeToString(RAND), hex.EncodeToString(RES), hex.EncodeToString(AUTN), hex.EncodeToString(ckPrime), hex.EncodeToString(ikPrime))
+		av = models.AvEapAkaPrimeAsAuthenticationVector(avEapAkaPrime)
 	}
 
-	return result, nil
+	response.SetAuthenticationVector(av)
+	response.SetSupi(supi)
+	return response, nil
 }
 
-func mapUdrErrorToProblemDetails(res *http.Response, err error) *models.ProblemDetails {
-	pd := &models.ProblemDetails{Detail: err.Error(), Status: http.StatusForbidden, Cause: authenticationRejected}
-	if res != nil {
-		switch res.StatusCode {
-		case http.StatusNotFound:
-			pd.Status, pd.Cause = http.StatusNotFound, userNotFoundError
-		case http.StatusForbidden:
-			pd.Status, pd.Cause = http.StatusForbidden, authenticationRejected
-		default:
-			pd.Status = http.StatusInternalServerError
-		}
-	}
-	return pd
-}
-
-// New handler for the PUT request to delete an authentication event.
+// HandleDeleteAuthRequest handles PUT requests to delete an authentication event.
 func HandleDeleteAuthRequest(request *httpwrapper.Request) *httpwrapper.Response {
 	supi := request.Params["supi"]
 	authEventId := request.Params["authEventId"]
@@ -502,33 +545,29 @@ func HandleDeleteAuthRequest(request *httpwrapper.Request) *httpwrapper.Response
 
 	if problemDetails != nil {
 		stats.IncrementUdmUeAuthenticationStats("delete", "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
 
 	stats.IncrementUdmUeAuthenticationStats("delete", "SUCCESS")
 	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 }
 
-// New procedure to handle the logic for deleting an authentication event.
+// DeleteAuthProcedure validates and removes the stored authentication event from the UDM context.
 func DeleteAuthProcedure(supi string, authEventId string) (problemDetails *models.ProblemDetails) {
-	// Find the UE's context and check if an event has been stored.
 	ue, ok := udm_context.UDM_Self().UdmUeFindBySupi(supi)
 	if !ok || ue.LastAuthenticationEvent == nil {
-		return &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
+		return utils.ProblemDetailsContextNotFound("Authentication event context not found")
 	}
-	// Validate that the ID from the request matches the one stored in memory.
-	if ue.LastAuthenticationEvent.AuthEventId != authEventId {
-		return &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "NOT_FOUND",
-			Detail: "The requested authEventId does not match the last known event.",
-		}
+	if ue.LastAuthEventId != authEventId {
+		return utils.ProblemDetailsWithCause(
+			"Not found",
+			http.StatusNotFound,
+			"The requested authEventId does not match the last known event.",
+			"NOT_FOUND",
+		)
 	}
-	// Remove the event from the context to prevent reuse.
 	ue.LastAuthenticationEvent = nil
+	ue.LastAuthEventId = ""
 	logger.UeauLog.Infof("Authentication event removed from UDM context for SUPI [%s].", supi)
-	return nil // Success
+	return nil
 }

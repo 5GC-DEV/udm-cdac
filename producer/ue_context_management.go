@@ -12,18 +12,15 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/5GC-DEV/openapi-cdac"
-	"github.com/5GC-DEV/openapi-cdac/Nudr_DataRepository"
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/Nudr_DR"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
-	"github.com/antihax/optional"
 	"github.com/omec-project/udm/consumer"
 	udmContext "github.com/omec-project/udm/context"
-	"github.com/omec-project/udm/factory"
 	"github.com/omec-project/udm/logger"
 	stats "github.com/omec-project/udm/metrics"
 	"github.com/omec-project/udm/producer/callback"
-	"github.com/omec-project/udm/util"
 )
 
 const (
@@ -32,39 +29,45 @@ const (
 	uecmSmfRegistrations = "smf-registrations"
 )
 
-func createUDMClientToUDR(id string) (*Nudr_DataRepository.APIClient, error) {
+func createUDMClientToUDR(id string) (*Nudr_DR.APIClient, error) {
 	uri := getUdrURI(id)
 	if uri == "" {
 		logger.Handlelog.Errorf("ID[%s] does not match any UDR", id)
 		return nil, fmt.Errorf("no UDR URI found")
 	}
-	cfg := Nudr_DataRepository.NewConfiguration()
-	cfg.SetBasePath(uri)
-	clientAPI := Nudr_DataRepository.NewAPIClient(cfg)
-	return clientAPI, nil
+	configuration := Nudr_DR.NewConfiguration()
+	serverConfig := &configuration.Servers[0]
+	if apiRootVar, exists := serverConfig.Variables["apiRoot"]; exists {
+		apiRootVar.DefaultValue = uri
+		serverConfig.Variables["apiRoot"] = apiRootVar
+	}
+	return Nudr_DR.NewAPIClient(configuration), nil
 }
 
 func getUdrURI(id string) string {
 	if strings.Contains(id, "imsi") || strings.Contains(id, "nai") { // supi
 		// Consolidation of SUPI logic: Find or create UE, then set URI once
 		ue, ok := udmContext.UDM_Self().UdmUeFindBySupi(id)
-		if !ok {
-			ue = udmContext.UDM_Self().NewUdmUe(id)
+		if ok {
+			return ue.GetOrSetUdrUri(func() string {
+				return consumer.SendNFInstancesUDR(id, consumer.NFDiscoveryToUDRParamSupi)
+			})
 		}
-		ue.UdrUri = consumer.SendNFInstancesUDR(id, consumer.NFDiscoveryToUDRParamSupi)
-		return ue.UdrUri
+		ue = udmContext.UDM_Self().NewUdmUe(id)
+		return ue.GetOrSetUdrUri(func() string {
+			return consumer.SendNFInstancesUDR(id, consumer.NFDiscoveryToUDRParamSupi)
+		})
 	} else if strings.Contains(id, "pei") {
 		var udrURI string
-		udmContext.UDM_Self().UdmUePool.Range(func(key, value interface{}) bool {
+		udmContext.UDM_Self().UdmUePool.Range(func(key, value any) bool {
 			ue := value.(*udmContext.UdmUeContext)
-
 			// Consolidation of PEI logic: Check both 3GPP and Non-3GPP registrations
-			is3GppMatch := ue.Amf3GppAccessRegistration != nil && ue.Amf3GppAccessRegistration.Pei == id
-			isNon3GppMatch := ue.AmfNon3GppAccessRegistration != nil && ue.AmfNon3GppAccessRegistration.Pei == id
-
+			is3GppMatch := ue.Amf3GppAccessRegistration != nil && ue.Amf3GppAccessRegistration.GetPei() == id
+			isNon3GppMatch := ue.AmfNon3GppAccessRegistration != nil && ue.AmfNon3GppAccessRegistration.GetPei() == id
 			if is3GppMatch || isNon3GppMatch {
-				ue.UdrUri = consumer.SendNFInstancesUDR(ue.Supi, consumer.NFDiscoveryToUDRParamSupi)
-				udrURI = ue.UdrUri
+				udrURI = ue.GetOrSetUdrUri(func() string {
+					return consumer.SendNFInstancesUDR(ue.Supi, consumer.NFDiscoveryToUDRParamSupi)
+				})
 				return false // Stop iteration
 			}
 			return true // Continue iteration
@@ -79,7 +82,7 @@ func getUdrURI(id string) string {
 }
 
 func HandleGetAmf3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infof("Handle HandleGetAmf3gppAccessRequest")
+	logger.UecmLog.Debugf("Handle HandleGetAmf3gppAccessRequest")
 	ueID := request.Params["ueId"]
 	supportedFeatures := request.Query.Get("supported-features")
 	response, problemDetails := GetAmf3gppAccessProcedure(ueID, supportedFeatures)
@@ -87,14 +90,12 @@ func HandleGetAmf3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Re
 		stats.IncrementUdmUeContextManagementStats("get", uecmAmf3gppAccess, "SUCCESS")
 		// status code is based on SPEC, and option headers
 		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
+	}
+	if problemDetails != nil {
 		stats.IncrementUdmUeContextManagementStats("get", uecmAmf3gppAccess, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
+	problemDetails = utils.ProblemDetailsUnspecified()
 	stats.IncrementUdmUeContextManagementStats("get", uecmAmf3gppAccess, "FAILURE")
 	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
 }
@@ -102,101 +103,89 @@ func HandleGetAmf3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Re
 func GetAmf3gppAccessProcedure(ueID string, supportedFeatures string) (
 	response *models.Amf3GppAccessRegistration, problemDetails *models.ProblemDetails,
 ) {
-	var queryAmfContext3gppParamOpts Nudr_DataRepository.QueryAmfContext3gppParamOpts
-	queryAmfContext3gppParamOpts.SupportedFeatures = optional.NewString(supportedFeatures)
-
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	amf3GppAccessRegistration, resp, err := clientAPI.AMF3GPPAccessRegistrationDocumentApi.
-		QueryAmfContext3gpp(context.Background(), ueID, &queryAmfContext3gppParamOpts)
+	apiQueryAmfContext3gppRequest := clientAPI.AMF3GPPAccessRegistrationDocumentAPI.
+		QueryAmfContext3gpp(context.Background(), ueID)
+	apiQueryAmfContext3gppRequest = apiQueryAmfContext3gppRequest.SupportedFeatures(supportedFeatures)
+	amf3GppAccessRegistration, resp, err := clientAPI.AMF3GPPAccessRegistrationDocumentAPI.
+		QueryAmfContext3gppExecute(apiQueryAmfContext3gppRequest)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Status: int32(resp.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
-		}
-		return nil, problemDetails
+		return nil, problemDetailsFromClientError(logger.UecmLog, resp, err)
 	}
 	defer func() {
 		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("QueryAmfContext3gpp response body cannot close: %+v", rspCloseErr)
+			logger.UecmLog.Errorf("QueryAmfContext3gpp response body cannot close: %+v", rspCloseErr)
 		}
 	}()
 
-	return &amf3GppAccessRegistration, nil
+	return amf3GppAccessRegistration, nil
 }
 
 func HandleGetAmfNon3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infoln("handle GetAmfNon3gppAccessRequest")
+	logger.UecmLog.Debugln("handle GetAmfNon3gppAccessRequest")
 	ueId := request.Params["ueId"]
 	supportedFeatures := request.Query.Get("supported-features")
-	var queryAmfContextNon3gppParamOpts Nudr_DataRepository.QueryAmfContextNon3gppParamOpts
-	queryAmfContextNon3gppParamOpts.SupportedFeatures = optional.NewString(supportedFeatures)
-	response, problemDetails := GetAmfNon3gppAccessProcedure(queryAmfContextNon3gppParamOpts, ueId)
+	response, problemDetails := GetAmfNon3gppAccessProcedure(supportedFeatures, ueId)
 	if response != nil {
 		stats.IncrementUdmUeContextManagementStats("get", uecmAmfNon3gppAccess, "SUCCESS")
 		// status code is based on SPEC, and option headers
 		return httpwrapper.NewResponse(http.StatusOK, nil, response)
-	} else if problemDetails != nil {
+	}
+	if problemDetails != nil {
 		stats.IncrementUdmUeContextManagementStats("get", uecmAmfNon3gppAccess, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
-	problemDetails = &models.ProblemDetails{
-		Status: http.StatusForbidden,
-		Cause:  "UNSPECIFIED",
-	}
+	problemDetails = utils.ProblemDetailsUnspecified()
 	stats.IncrementUdmUeContextManagementStats("get", uecmAmfNon3gppAccess, "FAILURE")
 	return httpwrapper.NewResponse(http.StatusForbidden, nil, problemDetails)
 }
 
-func GetAmfNon3gppAccessProcedure(queryAmfContextNon3gppParamOpts Nudr_DataRepository.
-	QueryAmfContextNon3gppParamOpts, ueID string) (response *models.AmfNon3GppAccessRegistration,
+func GetAmfNon3gppAccessProcedure(supportedFeatures, ueID string) (response *models.AmfNon3GppAccessRegistration,
 	problemDetails *models.ProblemDetails,
 ) {
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	amfNon3GppAccessRegistration, resp, err := clientAPI.AMFNon3GPPAccessRegistrationDocumentApi.
-		QueryAmfContextNon3gpp(context.Background(), ueID, &queryAmfContextNon3gppParamOpts)
+	apiQueryAmfContextNon3gppRequest := clientAPI.AMFNon3GPPAccessRegistrationDocumentAPI.
+		QueryAmfContextNon3gpp(context.Background(), ueID)
+	apiQueryAmfContextNon3gppRequest = apiQueryAmfContextNon3gppRequest.SupportedFeatures(supportedFeatures)
+	amfNon3GppAccessRegistration, resp, err := clientAPI.AMFNon3GPPAccessRegistrationDocumentAPI.
+		QueryAmfContextNon3gppExecute(apiQueryAmfContextNon3gppRequest)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Status: int32(resp.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
-		}
-		return nil, problemDetails
+		return nil, problemDetailsFromClientError(logger.UecmLog, resp, err)
 	}
 	defer func() {
 		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
-			logger.SdmLog.Errorf("QueryAmfContext3gpp response body cannot close: %+v", rspCloseErr)
+			logger.UecmLog.Errorf("QueryAmfContextNon3gpp response body cannot close: %+v", rspCloseErr)
 		}
 	}()
 
-	return &amfNon3GppAccessRegistration, nil
+	return amfNon3GppAccessRegistration, nil
 }
 
 func HandleRegistrationAmf3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infoln("handle RegistrationAmf3gppAccess")
+	logger.UecmLog.Debugln("handle RegistrationAmf3gppAccess")
 	registerRequest := request.Body.(models.Amf3GppAccessRegistration)
 	ueID := request.Params["ueId"]
-	logger.UecmLog.Info("UEID: ", ueID)
+	logger.UecmLog.Debugf("UEID: %s", ueID)
 	header, response, problemDetails := RegistrationAmf3gppAccessProcedure(registerRequest, ueID)
 	if response != nil {
 		stats.IncrementUdmUeContextManagementStats("create", uecmAmf3gppAccess, "SUCCESS")
 		// status code is based on SPEC, and option headers
 		return httpwrapper.NewResponse(http.StatusCreated, header, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmUeContextManagementStats("create", uecmAmf3gppAccess, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	} else {
-		stats.IncrementUdmUeContextManagementStats("create", uecmAmf3gppAccess, "SUCCESS")
-		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 	}
+	if problemDetails != nil {
+		stats.IncrementUdmUeContextManagementStats("create", uecmAmf3gppAccess, "FAILURE")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
+	}
+	stats.IncrementUdmUeContextManagementStats("create", uecmAmf3gppAccess, "SUCCESS")
+	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 }
 
 // RegistrationAmf3gppAccessProcedure TS 29.503 5.3.2.2.2
@@ -204,37 +193,27 @@ func RegistrationAmf3gppAccessProcedure(registerRequest models.Amf3GppAccessRegi
 	header http.Header, response *models.Amf3GppAccessRegistration, problemDetails *models.ProblemDetails,
 ) {
 	// TODO: EPS interworking with N26 is not supported yet in this stage
-	var oldAmf3GppAccessRegContext *models.Amf3GppAccessRegistration
+	callbackOldUri := ""
 	if udmContext.UDM_Self().UdmAmf3gppRegContextExists(ueID) {
 		ue, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
-		oldAmf3GppAccessRegContext = ue.Amf3GppAccessRegistration
+		if ue.Amf3GppAccessRegistration != nil {
+			callbackOldUri = ue.Amf3GppAccessRegistration.GetDeregCallbackUri()
+		}
 	}
 
 	udmContext.UDM_Self().CreateAmf3gppRegContext(ueID, registerRequest)
 
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	var createAmfContext3gppParamOpts Nudr_DataRepository.CreateAmfContext3gppParamOpts
-	optInterface := optional.NewInterface(registerRequest)
-	createAmfContext3gppParamOpts.Amf3GppAccessRegistration = optInterface
-	resp, err := clientAPI.AMF3GPPAccessRegistrationDocumentApi.CreateAmfContext3gpp(context.Background(),
-		ueID, &createAmfContext3gppParamOpts)
+	apiCreateAmfContext3gppRequest := clientAPI.AMF3GPPAccessRegistrationDocumentAPI.CreateAmfContext3gpp(context.Background(), ueID)
+	apiCreateAmfContext3gppRequest = apiCreateAmfContext3gppRequest.Amf3GppAccessRegistration(registerRequest)
+	_, resp, err := clientAPI.AMF3GPPAccessRegistrationDocumentAPI.CreateAmfContext3gppExecute(apiCreateAmfContext3gppRequest)
 	if err != nil {
-		// Explicitly check if the error is actually a 201 Created success
-		if resp != nil && resp.StatusCode == 201 {
-			logger.UecmLog.Infoln("UDR returned 201 Created")
-		} else {
-			logger.UecmLog.Errorln("CreateAmfContext3gpp error : ", err)
-			problemDetails = &models.ProblemDetails{
-				Status: int32(resp.StatusCode),
-				Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-				Detail: err.Error(),
-			}
-			return nil, nil, problemDetails
-		}
+		logger.UecmLog.Errorln("CreateAmfContext3gpp error:", err)
+		return nil, nil, problemDetailsFromClientError(logger.UecmLog, resp, err)
 	}
 	defer func() {
 		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
@@ -244,26 +223,22 @@ func RegistrationAmf3gppAccessProcedure(registerRequest models.Amf3GppAccessRegi
 
 	// TS 23.502 4.2.2.2.2 14d: UDM initiate a Nudm_UECM_DeregistrationNotification to the old AMF
 	// corresponding to the same (e.g. 3GPP) access, if one exists
-	if oldAmf3GppAccessRegContext != nil {
-		deregistData := models.DeregistrationData{
-			DeregReason: models.DeregistrationReason_SUBSCRIPTION_WITHDRAWN,
-			AccessType:  models.AccessType__3_GPP_ACCESS,
-		}
-		callback.SendOnDeregistrationNotification(ueID, oldAmf3GppAccessRegContext.DeregCallbackUri,
-			deregistData) // Deregistration Notify Triggered
+	if callbackOldUri != "" {
+		deregistData := models.NewDeregistrationData(models.DEREGISTRATIONREASON_SUBSCRIPTION_WITHDRAWN)
+		deregistData.SetAccessType(models.ACCESSTYPE__3_GPP_ACCESS)
+		callback.SendOnDeregistrationNotification3gpp(callbackOldUri, *deregistData) // Deregistration Notify Triggered
 
 		return nil, nil, nil
-	} else {
-		header = make(http.Header)
-		udmUe, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
-		header.Set("Location", udmUe.GetLocationURI(udmContext.LocationUriAmf3GppAccessRegistration))
-		return header, &registerRequest, nil
 	}
+	header = make(http.Header)
+	udmUe, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
+	header.Set("Location", udmUe.GetLocationURI(udmContext.LocationUriAmf3GppAccessRegistration))
+	return header, &registerRequest, nil
 }
 
 // HandleRegisterAmfNon3gppAccessRequest TS 29.503 5.3.2.2.3
 func HandleRegisterAmfNon3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infoln("handle RegisterAmfNon3gppAccessRequest")
+	logger.UecmLog.Debugln("handle RegisterAmfNon3gppAccessRequest")
 	registerRequest := request.Body.(models.AmfNon3GppAccessRegistration)
 	ueID := request.Params["ueId"]
 	header, response, problemDetails := RegisterAmfNon3gppAccessProcedure(registerRequest, ueID)
@@ -271,82 +246,73 @@ func HandleRegisterAmfNon3gppAccessRequest(request *httpwrapper.Request) *httpwr
 		stats.IncrementUdmUeContextManagementStats("create", uecmAmfNon3gppAccess, "SUCCESS")
 		// status code is based on SPEC, and option headers
 		return httpwrapper.NewResponse(http.StatusCreated, header, response)
-	} else if problemDetails != nil {
-		stats.IncrementUdmUeContextManagementStats("create", uecmAmfNon3gppAccess, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	} else {
-		stats.IncrementUdmUeContextManagementStats("create", uecmAmfNon3gppAccess, "SUCCESS")
-		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 	}
+	if problemDetails != nil {
+		stats.IncrementUdmUeContextManagementStats("create", uecmAmfNon3gppAccess, "FAILURE")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
+	}
+	stats.IncrementUdmUeContextManagementStats("create", uecmAmfNon3gppAccess, "SUCCESS")
+	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 }
 
 func RegisterAmfNon3gppAccessProcedure(registerRequest models.AmfNon3GppAccessRegistration, ueID string) (
 	header http.Header, response *models.AmfNon3GppAccessRegistration, problemDetails *models.ProblemDetails,
 ) {
-	var oldAmfNon3GppAccessRegContext *models.AmfNon3GppAccessRegistration
+	callbackOldUri := ""
 	if udmContext.UDM_Self().UdmAmfNon3gppRegContextExists(ueID) {
 		ue, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
-		oldAmfNon3GppAccessRegContext = ue.AmfNon3GppAccessRegistration
+		if ue.AmfNon3GppAccessRegistration != nil {
+			callbackOldUri = ue.AmfNon3GppAccessRegistration.GetDeregCallbackUri()
+		}
 	}
 
 	udmContext.UDM_Self().CreateAmfNon3gppRegContext(ueID, registerRequest)
 
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	var createAmfContextNon3gppParamOpts Nudr_DataRepository.CreateAmfContextNon3gppParamOpts
-	optInterface := optional.NewInterface(registerRequest)
-	createAmfContextNon3gppParamOpts.AmfNon3GppAccessRegistration = optInterface
-	resp, err := clientAPI.AMFNon3GPPAccessRegistrationDocumentApi.CreateAmfContextNon3gpp(
-		context.Background(), ueID, &createAmfContextNon3gppParamOpts)
+	apiCreateAmfContextNon3gppRequest := clientAPI.AMFNon3GPPAccessRegistrationDocumentAPI.CreateAmfContextNon3gpp(
+		context.Background(), ueID)
+	apiCreateAmfContextNon3gppRequest = apiCreateAmfContextNon3gppRequest.AmfNon3GppAccessRegistration(registerRequest)
+	_, resp, err := clientAPI.AMFNon3GPPAccessRegistrationDocumentAPI.CreateAmfContextNon3gppExecute(apiCreateAmfContextNon3gppRequest)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Status: int32(resp.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
-		}
-		return nil, nil, problemDetails
+		return nil, nil, problemDetailsFromClientError(logger.UecmLog, resp, err)
 	}
 	defer func() {
 		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
-			logger.UecmLog.Errorf("CreateAmfContext3gpp response body cannot close: %+v", rspCloseErr)
+			logger.UecmLog.Errorf("CreateAmfContextNon3gpp response body cannot close: %+v", rspCloseErr)
 		}
 	}()
 
 	// TS 23.502 4.2.2.2.2 14d: UDM initiate a Nudm_UECM_DeregistrationNotification to the old AMF
 	// corresponding to the same (e.g. 3GPP) access, if one exists
-	if oldAmfNon3GppAccessRegContext != nil {
-		deregistData := models.DeregistrationData{
-			DeregReason: models.DeregistrationReason_SUBSCRIPTION_WITHDRAWN,
-			AccessType:  models.AccessType_NON_3_GPP_ACCESS,
-		}
-		callback.SendOnDeregistrationNotification(ueID, oldAmfNon3GppAccessRegContext.DeregCallbackUri,
-			deregistData) // Deregistration Notify Triggered
+	if callbackOldUri != "" {
+		deregistData := models.NewDeregistrationData(models.DEREGISTRATIONREASON_SUBSCRIPTION_WITHDRAWN)
+		deregistData.SetAccessType(models.ACCESSTYPE_NON_3_GPP_ACCESS)
+		callback.SendOnDeregistrationNotificationNon3gpp(callbackOldUri, *deregistData) // Deregistration Notify Triggered
 
 		return nil, nil, nil
-	} else {
-		header = make(http.Header)
-		udmUe, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
-		header.Set("Location", udmUe.GetLocationURI(udmContext.LocationUriAmfNon3GppAccessRegistration))
-		return header, &registerRequest, nil
 	}
+	header = make(http.Header)
+	udmUe, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
+	header.Set("Location", udmUe.GetLocationURI(udmContext.LocationUriAmfNon3GppAccessRegistration))
+	return header, &registerRequest, nil
 }
 
 // HandleUpdateAmf3gppAccessRequest TODO: ueID may be SUPI or GPSI, but this function did not handle this condition
 func HandleUpdateAmf3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infoln("handle UpdateAmf3gppAccessRequest")
+	logger.UecmLog.Debugln("handle UpdateAmf3gppAccessRequest")
 	amf3GppAccessRegistrationModification := request.Body.(models.Amf3GppAccessRegistrationModification)
 	ueID := request.Params["ueId"]
 	problemDetails := UpdateAmf3gppAccessProcedure(amf3GppAccessRegistrationModification, ueID)
 	if problemDetails != nil {
 		stats.IncrementUdmUeContextManagementStats("update", uecmAmf3gppAccess, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	} else {
-		stats.IncrementUdmUeContextManagementStats("update", uecmAmf3gppAccess, "SUCCESS")
-		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
+	stats.IncrementUdmUeContextManagementStats("update", uecmAmf3gppAccess, "SUCCESS")
+	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 }
 
 func UpdateAmf3gppAccessProcedure(request models.Amf3GppAccessRegistrationModification, ueID string) (
@@ -356,81 +322,62 @@ func UpdateAmf3gppAccessProcedure(request models.Amf3GppAccessRegistrationModifi
 	currentContext := udmContext.UDM_Self().GetAmf3gppRegContext(ueID)
 	if currentContext == nil {
 		logger.UecmLog.Errorln("[UpdateAmf3gppAccess] Empty Amf3gppRegContext")
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return problemDetails
+		return utils.ProblemDetailsWithCause("Context not found", http.StatusForbidden, "", utils.CauseContextNotFound)
 	}
 
-	if request.Guami != nil {
+	// TS 29.503 Table 6.2.6.2.7-1: guami identifies the requesting AMF and is only used to validate the
+	// request; it does not imply a deregistration (purgeFlag does) and is not modified.
+	if guami, ok := request.GetGuamiOk(); ok {
 		udmUe, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
-		if udmUe.SameAsStoredGUAMI3gpp(*request.Guami) { // deregistration
-			logger.UecmLog.Infoln("UpdateAmf3gppAccess - deregistration")
-			request.PurgeFlag = true
-		} else {
-			logger.UecmLog.Errorln("INVALID_GUAMI")
-			problemDetails = &models.ProblemDetails{
-				Status: http.StatusForbidden,
-				Cause:  "INVALID_GUAMI",
-			}
-			return problemDetails
+		if !udmUe.SameAsStoredGUAMI3gpp(*guami) {
+			logger.UecmLog.Errorln(utils.CauseInvalidGuami)
+			return utils.ProblemDetailsWithCause("Invalid GUAMI", http.StatusForbidden, "", utils.CauseInvalidGuami)
 		}
-
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "Guami"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = *request.Guami
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
 	}
 
-	if request.PurgeFlag {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "PurgeFlag"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.PurgeFlag
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	purgeFlag := request.GetPurgeFlag()
+	if purgeFlag {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/PurgeFlag")
+		patchItemTmp.SetValue(purgeFlag)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
 	}
 
-	if request.Pei != "" {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "Pei"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.Pei
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	pei := request.GetPei()
+	if pei != "" {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/Pei")
+		patchItemTmp.SetValue(pei)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
 	}
 
-	if request.ImsVoPs != "" {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "ImsVoPs"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.ImsVoPs
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	imsVoPs := request.GetImsVoPs()
+	if imsVoPs != "" {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/ImsVoPs")
+		patchItemTmp.SetValue(imsVoPs)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
 	}
 
-	if request.BackupAmfInfo != nil {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "BackupAmfInfo"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.BackupAmfInfo
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	backupAmfInfo := request.GetBackupAmfInfo()
+	if backupAmfInfo != nil {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/BackupAmfInfo")
+		patchItemTmp.SetValue(backupAmfInfo)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
+	}
+
+	if len(patchItemReqArray) == 0 {
+		// Nothing to modify (e.g. only the guami validator was present).
+		return nil
 	}
 
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return util.ProblemDetailsSystemFailure(err.Error())
+		return utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	resp, err := clientAPI.AMF3GPPAccessRegistrationDocumentApi.AmfContext3gpp(context.Background(), ueID,
-		patchItemReqArray)
+	apiAmfContext3gppRequest := clientAPI.AMF3GPPAccessRegistrationDocumentAPI.AmfContext3gpp(context.Background(), ueID)
+	apiAmfContext3gppRequest = apiAmfContext3gppRequest.PatchItem(patchItemReqArray)
+	_, resp, err := clientAPI.AMF3GPPAccessRegistrationDocumentAPI.AmfContext3gppExecute(apiAmfContext3gppRequest)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Status: int32(resp.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
-		}
-
-		return problemDetails
+		return problemDetailsFromClientError(logger.UecmLog, resp, err)
 	}
 	defer func() {
 		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
@@ -443,17 +390,16 @@ func UpdateAmf3gppAccessProcedure(request models.Amf3GppAccessRegistrationModifi
 
 // HandleUpdateAmfNon3gppAccessRequest TODO: ueID may be SUPI or GPSI, but this function did not handle this condition
 func HandleUpdateAmfNon3gppAccessRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infoln("handle UpdateAmfNon3gppAccessRequest")
+	logger.UecmLog.Debugln("handle UpdateAmfNon3gppAccessRequest")
 	requestMSG := request.Body.(models.AmfNon3GppAccessRegistrationModification)
 	ueID := request.Params["ueId"]
 	problemDetails := UpdateAmfNon3gppAccessProcedure(requestMSG, ueID)
 	if problemDetails != nil {
 		stats.IncrementUdmUeContextManagementStats("update", uecmAmfNon3gppAccess, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	} else {
-		stats.IncrementUdmUeContextManagementStats("update", uecmAmfNon3gppAccess, "SUCCESS")
-		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
+	stats.IncrementUdmUeContextManagementStats("update", uecmAmfNon3gppAccess, "SUCCESS")
+	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 }
 
 func UpdateAmfNon3gppAccessProcedure(request models.AmfNon3GppAccessRegistrationModification, ueID string) (
@@ -463,80 +409,61 @@ func UpdateAmfNon3gppAccessProcedure(request models.AmfNon3GppAccessRegistration
 	currentContext := udmContext.UDM_Self().GetAmfNon3gppRegContext(ueID)
 	if currentContext == nil {
 		logger.UecmLog.Errorln("[UpdateAmfNon3gppAccess] Empty AmfNon3gppRegContext")
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusNotFound,
-			Cause:  "CONTEXT_NOT_FOUND",
-		}
-		return problemDetails
+		return utils.ProblemDetailsContextNotFound("")
 	}
 
-	if request.Guami != nil {
+	// See UpdateAmf3gppAccessProcedure: guami is only a request validator.
+	if guami, ok := request.GetGuamiOk(); ok {
 		udmUe, _ := udmContext.UDM_Self().UdmUeFindBySupi(ueID)
-		if udmUe.SameAsStoredGUAMINon3gpp(*request.Guami) { // deregistration
-			logger.UecmLog.Infoln("UpdateAmfNon3gppAccess - deregistration")
-			request.PurgeFlag = true
-		} else {
-			logger.UecmLog.Errorln("INVALID_GUAMI")
-			problemDetails = &models.ProblemDetails{
-				Status: http.StatusForbidden,
-				Cause:  "INVALID_GUAMI",
-			}
-			return problemDetails
+		if !udmUe.SameAsStoredGUAMINon3gpp(*guami) {
+			logger.UecmLog.Errorln(utils.CauseInvalidGuami)
+			return utils.ProblemDetailsWithCause("Invalid GUAMI", http.StatusForbidden, "", utils.CauseInvalidGuami)
 		}
-
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "Guami"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = *request.Guami
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
 	}
 
-	if request.PurgeFlag {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "PurgeFlag"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.PurgeFlag
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	purgeFlag := request.GetPurgeFlag()
+	if purgeFlag {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/PurgeFlag")
+		patchItemTmp.SetValue(purgeFlag)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
 	}
 
-	if request.Pei != "" {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "Pei"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.Pei
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	pei := request.GetPei()
+	if pei != "" {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/Pei")
+		patchItemTmp.SetValue(pei)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
 	}
 
-	if request.ImsVoPs != "" {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "ImsVoPs"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.ImsVoPs
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	imsVoPs := request.GetImsVoPs()
+	if imsVoPs != "" {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/ImsVoPs")
+		patchItemTmp.SetValue(imsVoPs)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
 	}
 
-	if request.BackupAmfInfo != nil {
-		var patchItemTmp models.PatchItem
-		patchItemTmp.Path = "/" + "BackupAmfInfo"
-		patchItemTmp.Op = models.PatchOperation_REPLACE
-		patchItemTmp.Value = request.BackupAmfInfo
-		patchItemReqArray = append(patchItemReqArray, patchItemTmp)
+	backupAmfInfo := request.GetBackupAmfInfo()
+	if backupAmfInfo != nil {
+		patchItemTmp := models.NewPatchItem(models.PATCHOPERATION_REPLACE, "/BackupAmfInfo")
+		patchItemTmp.SetValue(backupAmfInfo)
+		patchItemReqArray = append(patchItemReqArray, *patchItemTmp)
+	}
+
+	if len(patchItemReqArray) == 0 {
+		// Nothing to modify (e.g. only the guami validator was present).
+		return nil
 	}
 
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return util.ProblemDetailsSystemFailure(err.Error())
+		return utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	resp, err := clientAPI.AMFNon3GPPAccessRegistrationDocumentApi.AmfContextNon3gpp(context.Background(),
-		ueID, patchItemReqArray)
+	apiAmfContextNon3gppRequest := clientAPI.AMFNon3GPPAccessRegistrationDocumentAPI.AmfContextNon3gpp(context.Background(), ueID)
+	apiAmfContextNon3gppRequest = apiAmfContextNon3gppRequest.PatchItem(patchItemReqArray)
+	_, resp, err := clientAPI.AMFNon3GPPAccessRegistrationDocumentAPI.AmfContextNon3gppExecute(apiAmfContextNon3gppRequest)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Status: int32(resp.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
-		}
-		return problemDetails
+		return problemDetailsFromClientError(logger.UecmLog, resp, err)
 	}
 	defer func() {
 		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
@@ -548,37 +475,41 @@ func UpdateAmfNon3gppAccessProcedure(request models.AmfNon3GppAccessRegistration
 }
 
 func HandleDeregistrationSmfRegistrations(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infoln("handle DeregistrationSmfRegistrations")
+	logger.UecmLog.Debugln("handle DeregistrationSmfRegistrations")
 	ueID := request.Params["ueId"]
-	pduSessionID := request.Params["pduSessionId"]
-	problemDetails := DeregistrationSmfRegistrationsProcedure(ueID, pduSessionID)
+	pduSessionIDStr := request.Params["pduSessionId"]
+
+	pduSessionID, err := strconv.ParseInt(pduSessionIDStr, 10, 32)
+	if err != nil {
+		logger.UecmLog.Errorln("pduSessionID error:", err)
+		problemDetails := utils.ProblemDetailsMalformedRequestSyntax(err.Error())
+		stats.IncrementUdmUeContextManagementStats("delete", uecmSmfRegistrations, "FAILURE")
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
+	}
+
+	problemDetails := DeregistrationSmfRegistrationsProcedure(ueID, int32(pduSessionID))
 	if problemDetails != nil {
 		stats.IncrementUdmUeContextManagementStats("delete", uecmSmfRegistrations, "FAILURE")
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
-	} else {
-		stats.IncrementUdmUeContextManagementStats("delete", uecmSmfRegistrations, "SUCCESS")
-		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	}
+	stats.IncrementUdmUeContextManagementStats("delete", uecmSmfRegistrations, "SUCCESS")
+	return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 }
 
-func DeregistrationSmfRegistrationsProcedure(ueID string, pduSessionID string) (problemDetails *models.ProblemDetails) {
+func DeregistrationSmfRegistrationsProcedure(ueID string, pduSessionID int32) (problemDetails *models.ProblemDetails) {
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return util.ProblemDetailsSystemFailure(err.Error())
+		return utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
-	resp, err := clientAPI.SMFRegistrationDocumentApi.DeleteSmfContext(context.Background(), ueID, pduSessionID)
+	apiDeleteSmfRegistrationRequest := clientAPI.SMFRegistrationDocumentAPI.DeleteSmfRegistration(context.Background(), ueID, pduSessionID)
+	resp, err := clientAPI.SMFRegistrationDocumentAPI.DeleteSmfRegistrationExecute(apiDeleteSmfRegistrationRequest)
 	if err != nil {
-		problemDetails = &models.ProblemDetails{
-			Status: int32(resp.StatusCode),
-			Cause:  err.(openapi.GenericOpenAPIError).Model().(models.ProblemDetails).Cause,
-			Detail: err.Error(),
-		}
-		return problemDetails
+		return problemDetailsFromClientError(logger.UecmLog, resp, err)
 	}
 	defer func() {
 		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
-			logger.UecmLog.Errorf("DeleteSmfContext response body cannot close: %+v", rspCloseErr)
+			logger.UecmLog.Errorf("DeleteSmfRegistration response body cannot close: %+v", rspCloseErr)
 		}
 	}()
 
@@ -586,7 +517,7 @@ func DeregistrationSmfRegistrationsProcedure(ueID string, pduSessionID string) (
 }
 
 func HandleRegistrationSmfRegistrationsRequest(request *httpwrapper.Request) *httpwrapper.Response {
-	logger.UecmLog.Infoln("handle RegistrationSmfRegistrations")
+	logger.UecmLog.Debugln("handle RegistrationSmfRegistrations")
 	registerRequest := request.Body.(models.SmfRegistration)
 	ueID := request.Params["ueId"]
 	pduSessionID := request.Params["pduSessionId"]
@@ -594,10 +525,11 @@ func HandleRegistrationSmfRegistrationsRequest(request *httpwrapper.Request) *ht
 	header, response, problemDetails := RegistrationSmfRegistrationsProcedure(&registerRequest, ueID, pduSessionID)
 
 	if problemDetails != nil {
+		stats.IncrementUdmUeContextManagementStats("create", uecmSmfRegistrations, "FAILURE")
 		// Proper 3GPP Content-Type for Errors (TS 29.571 Section 5.2.2)
 		errHeader := make(http.Header)
 		errHeader.Set("Content-Type", "application/problem+json")
-		return httpwrapper.NewResponse(int(problemDetails.Status), errHeader, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), errHeader, problemDetails)
 	}
 
 	if response != nil {
@@ -613,58 +545,71 @@ func HandleRegistrationSmfRegistrationsRequest(request *httpwrapper.Request) *ht
 func RegistrationSmfRegistrationsProcedure(request *models.SmfRegistration, ueID string, pduSessionID string) (
 	header http.Header, response *models.SmfRegistration, problemDetails *models.ProblemDetails,
 ) {
-	// Maintain local UDM state
+	// Validate before mutating context to avoid persisting invalid state.
+	pduID64, errParse := strconv.ParseInt(pduSessionID, 10, 32)
+	if errParse != nil {
+		logger.UecmLog.Errorf("Invalid PDU Session ID [%s]: %v", pduSessionID, errParse)
+		return nil, nil, utils.ProblemDetailsWithCause(
+			"Invalid PDU Session ID",
+			http.StatusBadRequest,
+			"The PDU Session ID provided is not a valid integer",
+			"INVALID_PDU_SESSION_ID",
+		)
+	}
+	pduID32 := int32(pduID64)
+
+	// Check existence before CreateSmfRegContext; that call always sets PduSessionID.
 	contextExisted := !udmContext.UDM_Self().UdmSmfRegContextNotExists(ueID)
 	udmContext.UDM_Self().CreateSmfRegContext(ueID, pduSessionID)
 
 	// Setup UDR Client
 	clientAPI, err := createUDMClientToUDR(ueID)
 	if err != nil {
-		return nil, nil, util.ProblemDetailsSystemFailure(err.Error())
+		return nil, nil, utils.ProblemDetailsSystemFailure(err.Error())
 	}
 
 	// The UDM must authorize the request based on subscription data presence and access barring.
-	var servingPlmnStr string
-	isRoaming := true // Default to roaming unless found in Home Support List
-	if request.PlmnId != nil {
-		servingPlmnStr = request.PlmnId.Mcc + request.PlmnId.Mnc
-		// Determine Roaming Status by comparing Serving PLMN with Home PLMN Support List
-		for _, homePlmn := range factory.UdmConfig.Configuration.PlmnSupportList {
-			if request.PlmnId.Mcc == homePlmn.Mcc && request.PlmnId.Mnc == homePlmn.Mnc {
-				isRoaming = false
-				break
-			}
+	plmnID := request.GetPlmnId()
+	servingPlmnStr := plmnID.GetMcc() + plmnID.GetMnc()
+	homePlmns := udmContext.UDM_Self().GetPlmnList()
+	isRoaming := len(homePlmns) > 0
+	for _, homePlmn := range homePlmns {
+		if plmnID.GetMcc() == homePlmn.GetMcc() && plmnID.GetMnc() == homePlmn.GetMnc() {
+			isRoaming = false
+			break
 		}
 	}
 
 	// Fetch Subscription Data for the Serving PLMN
-	amData, resp, errQuery := clientAPI.AccessAndMobilitySubscriptionDataDocumentApi.
-		QueryAmData(context.Background(), ueID, servingPlmnStr, nil)
+	apiQueryAmDataRequest := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.QueryAmData(
+		context.Background(), ueID, servingPlmnStr)
+	amData, resp, errQuery := clientAPI.AccessAndMobilitySubscriptionDataDocumentAPI.QueryAmDataExecute(apiQueryAmDataRequest)
+	if resp != nil && resp.Body != nil {
+		defer closeResponseBody(logger.UecmLog, resp, "QueryAmData")
+	}
 
 	if errQuery != nil {
 		if resp != nil && resp.StatusCode == http.StatusNotFound {
 			if isRoaming {
-				return nil, nil, &models.ProblemDetails{
-					Status: http.StatusForbidden,
-					Cause:  "ROAMING_NOT_ALLOWED",
-					Detail: "No roaming profile found for this VPLMN",
-				}
+				return nil, nil, utils.ProblemDetailsWithCause(
+					"Roaming not allowed",
+					http.StatusForbidden,
+					"No roaming profile found for this VPLMN",
+					"ROAMING_NOT_ALLOWED",
+				)
 			}
-			// If not roaming, data not found
-			return nil, nil, &models.ProblemDetails{
-				Status: http.StatusNotFound,
-				Cause:  "USER_NOT_FOUND",
-			}
+			return nil, nil, utils.ProblemDetailsUserNotFound()
 		}
-	} else if resp.StatusCode == http.StatusOK {
+	} else if resp != nil && resp.StatusCode == http.StatusOK && amData != nil {
 		// Check ODB for Roaming
-		odb := string(amData.OdbPacketServices)
-		if odb != "" && (odb == "ALL_PACKET_SERVICES" || odb == "ROAMER_ACCESS_VPLMN_AP") {
-			return nil, nil, &models.ProblemDetails{
-				Status: http.StatusForbidden,
-				Cause:  "ROAMING_NOT_ALLOWED",
-				Detail: "Roaming is barred by operator determined barring rules",
-			}
+		odb := amData.GetOdbPacketServices()
+		if odb == models.ODBPACKETSERVICES_ALL_PACKET_SERVICES || odb == models.ODBPACKETSERVICES_ROAMER_ACCESS_VPLMN_AP {
+			return nil, nil, utils.ProblemDetailsWithCause(
+				"Roaming not allowed",
+				http.StatusForbidden,
+				"Roaming is barred by operator determined barring rules",
+				"ROAMING_NOT_ALLOWED",
+			)
 		}
 		/*
 		* TODO: IMPLEMENT FULL ROAMING AUTHORIZATION PROCEDURE
@@ -683,46 +628,18 @@ func RegistrationSmfRegistrationsProcedure(request *models.SmfRegistration, ueID
 		* - 3GPP TS 29.503 Section 6.2.3.5.1 (Resource Definition)
 		 */
 	}
-	if resp != nil && resp.Body != nil {
-		resp.Body.Close()
-	}
-	// Proceed with Registration in UDR if authorized
-	pduID64, errParse := strconv.ParseInt(pduSessionID, 10, 32)
-	if errParse != nil {
-		logger.UecmLog.Errorf("Invalid PDU Session ID [%s]: %v", pduSessionID, errParse)
-		return nil, nil, &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "INVALID_PDU_SESSION_ID",
-			Detail: "The PDU Session ID provided is not a valid integer",
-		}
-	}
 
-	pduID32 := int32(pduID64) // Convert ID type
-	var createSmfContextNon3gppParamOpts Nudr_DataRepository.CreateSmfContextNon3gppParamOpts
-	createSmfContextNon3gppParamOpts.SmfRegistration = optional.NewInterface(*request)
-	// Create SMF context in UDR
-	resp, err = clientAPI.SMFRegistrationDocumentApi.CreateSmfContextNon3gpp(context.Background(), ueID, pduID32, &createSmfContextNon3gppParamOpts)
+	// Proceed with Registration in UDR if authorized
+	apiCreateOrUpdateSmfRegistrationRequest := clientAPI.SMFRegistrationDocumentAPI.CreateOrUpdateSmfRegistration(
+		context.Background(), ueID, pduID32)
+	apiCreateOrUpdateSmfRegistrationRequest = apiCreateOrUpdateSmfRegistrationRequest.SmfRegistration(*request)
+	_, respCreate, err := clientAPI.SMFRegistrationDocumentAPI.CreateOrUpdateSmfRegistrationExecute(apiCreateOrUpdateSmfRegistrationRequest)
 	if err != nil {
-		if resp != nil && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusCreated) {
-			logger.UecmLog.Debugln("UDR SMF Registration success")
-		} else {
-			problemDetails = &models.ProblemDetails{Status: http.StatusInternalServerError} // Default error
-			if apiErr, ok := err.(openapi.GenericOpenAPIError); ok {
-				if model := apiErr.Model(); model != nil { // Extract UDR error
-					if pd, ok := model.(models.ProblemDetails); ok {
-						problemDetails = &pd // Use UDR provided cause
-					}
-				}
-			}
-			return nil, nil, problemDetails
-		}
+		return nil, nil, problemDetailsFromClientError(logger.UecmLog, respCreate, err)
 	}
-	// Close response body safely
-	defer func() {
-		if rspCloseErr := resp.Body.Close(); rspCloseErr != nil {
-			logger.UecmLog.Errorf("CreateSmfContextNon3gpp response body cannot close: %+v", rspCloseErr)
-		}
-	}()
+	if respCreate != nil && respCreate.Body != nil {
+		defer closeResponseBody(logger.UecmLog, respCreate, "CreateOrUpdateSmfRegistration")
+	}
 
 	if contextExisted {
 		return nil, nil, nil // Return 204 No Content for updates

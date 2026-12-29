@@ -1,6 +1,7 @@
+// SPDX-FileCopyrightText: 2025 Intel Corporation
+// SPDX-FileCopyrightText: 2024 Canonical Ltd.
 // SPDX-FileCopyrightText: 2021 Open Networking Foundation <info@opennetworking.org>
 // Copyright 2019 free5GC.org
-// SPDX-FileCopyrightText: 2024 Canonical Ltd.
 // SPDX-License-Identifier: Apache-2.0
 //
 
@@ -10,12 +11,12 @@ import (
 	"os"
 	"time"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
-	"github.com/5GC-DEV/util-cdac/util_3gpp/suci"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
 	"github.com/google/uuid"
 	"github.com/omec-project/udm/context"
 	"github.com/omec-project/udm/factory"
 	"github.com/omec-project/udm/logger"
+	"github.com/omec-project/udm/suci"
 )
 
 // InitUDMContext initializes the UDM context with configuration data.
@@ -43,7 +44,6 @@ func InitUDMContext(udmContext *context.UDMContext) {
 	udmContext.NrfUri = configuration.NrfUri
 	initSuciProfiles(udmContext, configuration)
 
-	udmContext.PlmnList = configuration.PlmnList
 	udmContext.InitNFService(configuration.ServiceList, config.Info.Version)
 }
 

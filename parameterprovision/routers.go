@@ -18,10 +18,7 @@ import (
 	"net/http"
 	"strings"
 
-	utilLogger "github.com/5GC-DEV/util-cdac/logger"
-	"github.com/5GC-DEV/util-cdac/middleware"
 	"github.com/gin-gonic/gin"
-	"github.com/omec-project/udm/logger"
 )
 
 // Route is the information for every URI.
@@ -39,14 +36,6 @@ type Route struct {
 // Routes is the list of the generated Route.
 type Routes []Route
 
-// NewRouter returns a new router.
-func NewRouter() *gin.Engine {
-	router := utilLogger.NewGinWithZap(logger.GinLog)
-	router.Use(middleware.IdempotencyMiddleware())
-	AddService(router)
-	return router
-}
-
 func AddService(engine *gin.Engine) *gin.RouterGroup {
 	group := engine.Group("/nudm-pp/v1")
 
@@ -54,6 +43,8 @@ func AddService(engine *gin.Engine) *gin.RouterGroup {
 		switch route.Method {
 		case "GET":
 			group.GET(route.Pattern, route.HandlerFunc)
+		case "OPTIONS":
+			group.OPTIONS(route.Pattern, route.HandlerFunc)
 		case "POST":
 			group.POST(route.Pattern, route.HandlerFunc)
 		case "PUT":

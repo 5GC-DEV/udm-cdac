@@ -10,7 +10,8 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/5GC-DEV/openapi-cdac/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/models"
+	"github.com/5GC-DEV/openapi-cdac/v2/utils"
 	"github.com/5GC-DEV/util-cdac/httpwrapper"
 	udm_context "github.com/omec-project/udm/context"
 	"github.com/omec-project/udm/logger"
@@ -19,8 +20,8 @@ import (
 const (
 	anyUE            = "anyUE"
 	prefixMsisdn     = "msisdn-"
-	prefixExtid      = "extid-"
-	prefixExtgroupId = "extgroupid-"
+	prefixExtID      = "extid-"
+	prefixExtgroupID = "extgroupid-"
 	fmtPatchItem     = "patch item: %+v"
 )
 
@@ -34,12 +35,9 @@ func HandleCreateEeSubscription(request *httpwrapper.Request) *httpwrapper.Respo
 	if createdEESubscription != nil {
 		return httpwrapper.NewResponse(http.StatusCreated, nil, createdEESubscription)
 	} else if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
-		problemDetails = &models.ProblemDetails{
-			Status: http.StatusInternalServerError,
-			Cause:  "UNSPECIFIED_NF_FAILURE",
-		}
+		problemDetails = utils.ProblemDetailsWithCause("Unspecified NF failure", http.StatusInternalServerError, "", utils.CauseUnspecifiedNfFailure)
 		return httpwrapper.NewResponse(http.StatusInternalServerError, nil, problemDetails)
 	}
 }
@@ -56,49 +54,33 @@ func CreateEeSubscriptionProcedure(ueIdentity string,
 	case strings.HasPrefix(ueIdentity, prefixMsisdn):
 		fallthrough
 	// GPSI (External identifier) represents a single UE
-	case strings.HasPrefix(ueIdentity, prefixExtid):
+	case strings.HasPrefix(ueIdentity, prefixExtID):
 		if ue, ok := udmSelf.UdmUeFindByGpsi(ueIdentity); ok {
 			id, err := udmSelf.EeSubscriptionIDGenerator.Allocate()
 			if err != nil {
-				problemDetails := &models.ProblemDetails{
-					Status: http.StatusInternalServerError,
-					Cause:  "UNSPECIFIED_NF_FAILURE",
-				}
-				return nil, problemDetails
+				return nil, utils.ProblemDetailsWithCause("Unspecified NF failure", http.StatusInternalServerError, "", utils.CauseUnspecifiedNfFailure)
 			}
 
 			subscriptionID := strconv.Itoa(int(id))
-			ue.EeSubscriptions[subscriptionID] = &eesubscription
-			createdEeSubscription := &models.CreatedEeSubscription{
-				EeSubscription: &eesubscription,
-			}
+			ue.StoreEeSubscription(subscriptionID, &eesubscription)
+			createdEeSubscription := models.NewCreatedEeSubscription(eesubscription)
 			return createdEeSubscription, nil
 		} else {
-			problemDetails := &models.ProblemDetails{
-				Status: http.StatusNotFound,
-				Cause:  "USER_NOT_FOUND",
-			}
-			return nil, problemDetails
+			return nil, utils.ProblemDetailsUserNotFound()
 		}
 	// external groupID represents a group of UEs
-	case strings.HasPrefix(ueIdentity, prefixExtgroupId):
+	case strings.HasPrefix(ueIdentity, prefixExtgroupID):
 		id, err := udmSelf.EeSubscriptionIDGenerator.Allocate()
 		if err != nil {
-			problemDetails := &models.ProblemDetails{
-				Status: http.StatusInternalServerError,
-				Cause:  "UNSPECIFIED_NF_FAILURE",
-			}
-			return nil, problemDetails
+			return nil, utils.ProblemDetailsWithCause("Unspecified NF failure", http.StatusInternalServerError, "", utils.CauseUnspecifiedNfFailure)
 		}
 		subscriptionID := strconv.Itoa(int(id))
-		createdEeSubscription := &models.CreatedEeSubscription{
-			EeSubscription: &eesubscription,
-		}
+		createdEeSubscription := models.NewCreatedEeSubscription(eesubscription)
 
-		udmSelf.UdmUePool.Range(func(key, value interface{}) bool {
+		udmSelf.UdmUePool.Range(func(key, value any) bool {
 			ue := value.(*udm_context.UdmUeContext)
 			if ue.ExternalGroupID == ueIdentity {
-				ue.EeSubscriptions[subscriptionID] = &eesubscription
+				ue.StoreEeSubscription(subscriptionID, &eesubscription)
 			}
 			return true
 		})
@@ -107,33 +89,21 @@ func CreateEeSubscriptionProcedure(ueIdentity string,
 	case ueIdentity == anyUE:
 		id, err := udmSelf.EeSubscriptionIDGenerator.Allocate()
 		if err != nil {
-			problemDetails := &models.ProblemDetails{
-				Status: http.StatusInternalServerError,
-				Cause:  "UNSPECIFIED_NF_FAILURE",
-			}
-			return nil, problemDetails
+			return nil, utils.ProblemDetailsWithCause("Unspecified NF failure", http.StatusInternalServerError, "", utils.CauseUnspecifiedNfFailure)
 		}
 		subscriptionID := strconv.Itoa(int(id))
-		createdEeSubscription := &models.CreatedEeSubscription{
-			EeSubscription: &eesubscription,
-		}
-		udmSelf.UdmUePool.Range(func(key, value interface{}) bool {
+		createdEeSubscription := models.NewCreatedEeSubscription(eesubscription)
+		udmSelf.UdmUePool.Range(func(key, value any) bool {
 			ue := value.(*udm_context.UdmUeContext)
-			ue.EeSubscriptions[subscriptionID] = &eesubscription
+			ue.StoreEeSubscription(subscriptionID, &eesubscription)
 			return true
 		})
 		return createdEeSubscription, nil
 	default:
-		problemDetails := &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "MANDATORY_IE_INCORRECT",
-			InvalidParams: []models.InvalidParam{
-				{
-					Param:  "ueIdentity",
-					Reason: "incorrect format",
-				},
-			},
-		}
+		problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("")
+		invalidParam := models.NewInvalidParam("ueIdentity")
+		invalidParam.SetReason("incorrect format")
+		problemDetails.SetInvalidParams([]models.InvalidParam{*invalidParam})
 		return nil, problemDetails
 	}
 }
@@ -153,22 +123,22 @@ func DeleteEeSubscriptionProcedure(ueIdentity string, subscriptionID string) {
 	switch {
 	case strings.HasPrefix(ueIdentity, prefixMsisdn):
 		fallthrough
-	case strings.HasPrefix(ueIdentity, prefixExtid):
+	case strings.HasPrefix(ueIdentity, prefixExtID):
 		if ue, ok := udmSelf.UdmUeFindByGpsi(ueIdentity); ok {
-			delete(ue.EeSubscriptions, subscriptionID)
+			ue.DeleteEeSubscription(subscriptionID)
 		}
-	case strings.HasPrefix(ueIdentity, prefixExtgroupId):
-		udmSelf.UdmUePool.Range(func(key, value interface{}) bool {
+	case strings.HasPrefix(ueIdentity, prefixExtgroupID):
+		udmSelf.UdmUePool.Range(func(key, value any) bool {
 			ue := value.(*udm_context.UdmUeContext)
 			if ue.ExternalGroupID == ueIdentity {
-				delete(ue.EeSubscriptions, subscriptionID)
+				ue.DeleteEeSubscription(subscriptionID)
 			}
 			return true
 		})
 	case ueIdentity == anyUE:
-		udmSelf.UdmUePool.Range(func(key, value interface{}) bool {
+		udmSelf.UdmUePool.Range(func(key, value any) bool {
 			ue := value.(*udm_context.UdmUeContext)
-			delete(ue.EeSubscriptions, subscriptionID)
+			ue.DeleteEeSubscription(subscriptionID)
 			return true
 		})
 	}
@@ -189,7 +159,7 @@ func HandleUpdateEeSubscription(request *httpwrapper.Request) *httpwrapper.Respo
 
 	problemDetails := UpdateEeSubscriptionProcedure(ueIdentity, subscriptionID, patchList)
 	if problemDetails != nil {
-		return httpwrapper.NewResponse(int(problemDetails.Status), nil, problemDetails)
+		return httpwrapper.NewResponse(int(problemDetails.GetStatus()), nil, problemDetails)
 	} else {
 		return httpwrapper.NewResponse(http.StatusNoContent, nil, nil)
 	}
@@ -198,7 +168,11 @@ func HandleUpdateEeSubscription(request *httpwrapper.Request) *httpwrapper.Respo
 // TODO: complete this procedure based on TS 29503 5.5
 // applyPatchToUe localizes the patching logic and reduces nesting in the main caller.
 func applyPatchToUe(ue *udm_context.UdmUeContext, subscriptionID string, patchList []models.PatchItem) bool {
-	if _, ok := ue.EeSubscriptions[subscriptionID]; !ok {
+	// Defensive check to prevent nil pointer dereference panics
+	if ue == nil {
+		return false
+	}
+	if !ue.HasEeSubscription(subscriptionID) {
 		return false
 	}
 	for _, patchItem := range patchList {
@@ -214,18 +188,14 @@ func UpdateEeSubscriptionProcedure(ueIdentity string, subscriptionID string,
 	udmSelf := udm_context.UDM_Self()
 
 	switch {
-	case strings.HasPrefix(ueIdentity, prefixMsisdn), strings.HasPrefix(ueIdentity, prefixExtid):
+	case strings.HasPrefix(ueIdentity, prefixMsisdn), strings.HasPrefix(ueIdentity, prefixExtID):
 		ue, ok := udmSelf.UdmUeFindByGpsi(ueIdentity)
 		if !ok || !applyPatchToUe(ue, subscriptionID, patchList) {
-			return &models.ProblemDetails{
-				Status: http.StatusNotFound,
-				Cause:  "SUBSCRIPTION_NOT_FOUND",
-			}
+			return utils.ProblemDetailsWithCause("Subscription not found", http.StatusNotFound, "", utils.CauseSubscriptionNotFound)
 		}
 		return nil
-
-	case strings.HasPrefix(ueIdentity, prefixExtgroupId):
-		udmSelf.UdmUePool.Range(func(key, value interface{}) bool {
+	case strings.HasPrefix(ueIdentity, prefixExtgroupID):
+		udmSelf.UdmUePool.Range(func(key, value any) bool {
 			ue := value.(*udm_context.UdmUeContext)
 			if ue.ExternalGroupID == ueIdentity {
 				applyPatchToUe(ue, subscriptionID, patchList)
@@ -235,19 +205,17 @@ func UpdateEeSubscriptionProcedure(ueIdentity string, subscriptionID string,
 		return nil
 
 	case ueIdentity == anyUE:
-		udmSelf.UdmUePool.Range(func(key, value interface{}) bool {
+		udmSelf.UdmUePool.Range(func(key, value any) bool {
 			applyPatchToUe(value.(*udm_context.UdmUeContext), subscriptionID, patchList)
 			return true
 		})
 		return nil
 
 	default:
-		return &models.ProblemDetails{
-			Status: http.StatusBadRequest,
-			Cause:  "MANDATORY_IE_INCORRECT",
-			InvalidParams: []models.InvalidParam{
-				{Param: "ueIdentity", Reason: "incorrect format"},
-			},
-		}
+		problemDetails := utils.ProblemDetailsMandatoryIeIncorrect("")
+		invalidParam := models.NewInvalidParam("ueIdentity")
+		invalidParam.SetReason("incorrect format")
+		problemDetails.SetInvalidParams([]models.InvalidParam{*invalidParam})
+		return problemDetails
 	}
 }
